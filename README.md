@@ -3,8 +3,7 @@ Alternative hot module mounting for DebianDog via mount namespaces, overlayfs, a
 
 # noafs, pm-tui and pm-apt — English-interface snapshot
 
-# I’ve found a couple of other bugs and I’m fixing them. /root/.local/share/applications/pluma.desktop
-
+# I’ve found a couple of other bugs and I’m fixing them. I’ll let you know that it’s fixed.
 ---
 
 ## Dependencies
