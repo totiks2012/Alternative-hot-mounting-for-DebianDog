@@ -1,14 +1,12 @@
-# Alternative-hot-mounting-for-DebianDog
-Alternative hot module mounting for DebianDog via mount namespaces, overlayfs, and .noafs-bridge manifests without host symlinks.
-
 # noafs, pm-tui and pm-apt — English-interface snapshot
 
-# I’ve found a couple of other bugs and I’m fixing them. I’ll let you know that it’s fixed.
+This English snapshot contains the current `noafs`, `pm-tui` and `pm-apt`
+with English user-interface strings. The code and the manifest format are
+unchanged; only the visible UI text was translated.
+
 ---
 
 ## Dependencies
-
-![hot-mount.gif](./hot-mount.gif)
 
 The tools are plain shell scripts, but they are not dependency-free. The
 list below is the practical minimum for a Debian Dog / Debian live system.
@@ -338,8 +336,8 @@ live process by namespace inode.
 
 `drop`:
 
-- removes published host paths in reverse order;
-- refuses to unmount a busy projection;
+- removes the module namespace and its state directory;
+- refuses to tear down a busy projection;
 - terminates orphan helper processes in the module namespace;
 - stops the keeper and lets the kernel tear the namespace down;
 - never uses `umount -l` or `umount -f`.
@@ -384,6 +382,16 @@ The host does not need a permanent mount of the module. Instead:
 - `pm-tui` writes `.desktop` launchers whose `Exec` calls
   `pm-tui --run NAME`;
 - `pm-tui` can also write CLI wrappers that call `pm-tui --enter`.
+
+Bridges do **not** mount the module by themselves. If the module was
+explicitly unmounted, `pm-tui --run` and `pm-tui --enter` exit with
+`module is not mounted` (status 2) instead of silently applying it again.
+Mount the module explicitly from the TUI or with `noafs apply`.
+
+The `pm-tui` Unmount action and its idle auto-drop remove the generated
+`.desktop` and CLI bridges after a successful drop. A direct `noafs drop`
+only removes the projection; host launchers created earlier remain, but
+they are inactive.
 
 The module tree stays isolated; only small host files are created.
 

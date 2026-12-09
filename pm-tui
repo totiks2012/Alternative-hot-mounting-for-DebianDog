@@ -201,7 +201,7 @@ refresh_projections() {
 			warn "no recorded source for $name"
 			continue
 		fi
-		"$NOAFS" drop "$name"
+		drop_module_and_bridges "$name"
 		drc=$?
 		if [ "$drc" -ne 0 ]; then
 			rc=$drc
@@ -653,27 +653,20 @@ export_module_desktop() {
 	return 0
 }
 
-# Foreground run for terminal/TUI commands: apply if needed, run inside the
-# projection attached to the current terminal, then drop only if we mounted it.
+# Foreground run for terminal/TUI commands: the module must already be
+# mounted.  Explicit unmount must stay effective; bridges never remount it
+# behind the user's back.
 enter_foreground() {
-	local name="$1" file newly=0 rc
+	local name="$1" rc
 	shift
 	[ "${1:-}" = -- ] && shift
 	[ "$#" -ge 1 ] || die 1 "no command given"
 	if ! is_applied "$name"; then
-		file=$(resolve_run_target "$name") ||
-			die 2 "module not found: $name"
-		"$NOAFS" apply "$file" "$name" || return $?
-		newly=1
-		export_module_desktop "$name" ||
-			warn "cannot publish entry: $name"
+		err "module is not mounted: $name"
+		return 2
 	fi
 	"$NOAFS" enter "$name" -- "$@"
 	rc=$?
-	# Autoloaded modules stay mounted for the whole session.
-	if [ "$newly" = 1 ] && ! is_autoloaded "$name"; then
-		"$NOAFS" drop "$name" || warn "cannot drop $name"
-	fi
 	return "$rc"
 }
 
@@ -725,7 +718,7 @@ write_file() {
 launch_abort() {
 	local name="$1" newly="$2" rc="$3"
 	if [ "$newly" = 1 ]; then
-		"$NOAFS" drop "$name" >/dev/null 2>&1 || true
+		drop_module_and_bridges "$name" >/dev/null 2>&1 || true
 	fi
 	flock -u 9 2>/dev/null || true
 	exec 9>&-
@@ -768,8 +761,8 @@ resolve_launch() {
 }
 
 launch_module() {
-	local watch="$1" file="$2" name="$3"
-	shift 3
+	local watch="$1" file="$2" name="$3" allow_apply="$4"
+	shift 4
 	local run epoch instance rc newly=0 log app_pid app_start
 	local watcher_pid watcher_start argv args_file token
 	need setsid
@@ -792,6 +785,11 @@ launch_module() {
 	fi
 	kill_old_watcher "$run"
 	if ! is_applied "$name"; then
+		if [ "$allow_apply" != 1 ]; then
+			err "module is not mounted: $name"
+			launch_abort "$name" 0 2
+			return $?
+		fi
 		if ! "$NOAFS" apply "$file" "$name"; then
 			rc=$?
 			launch_abort "$name" "$newly" "$rc"
@@ -920,7 +918,7 @@ idle_watch() {
 			exec 9>&-
 			exit 0
 		fi
-		"$NOAFS" drop "$name"
+		drop_module_and_bridges "$name"
 		rc=$?
 		flock -u 9
 		exec 9>&-
@@ -1112,6 +1110,16 @@ remove_module_bridges() {
 	return 0
 }
 
+# Drop a projection and remove the host launchers generated for it.  Used by
+# explicit unmount, idle auto-drop and aborted launches, so a module that is
+# no longer mounted never leaves a working-looking .desktop or CLI wrapper.
+drop_module_and_bridges() {
+	local name="$1"
+	"$NOAFS" drop "$name" || return $?
+	remove_module_bridges "$name"
+	return 0
+}
+
 # Best-effort desktop notification; never affects the delete result.
 notify_send() {
 	command -v notify-send >/dev/null 2>&1 || return 0
@@ -1213,11 +1221,11 @@ main_loop() {
 		fi
 		case $answer in
 		Launch)
-			if launch_module 1 "$file" "$name"; then rc=0; else rc=$?; fi
+			if launch_module 1 "$file" "$name" 1; then rc=0; else rc=$?; fi
 			;;
 		"$plug_label")
 			if [ "$mounted" = 1 ]; then
-				if "$NOAFS" drop "$name"; then rc=0; else rc=$?; fi
+				if drop_module_and_bridges "$name"; then rc=0; else rc=$?; fi
 			else
 				if "$NOAFS" apply "$file" "$name"; then
 					rc=0
@@ -1292,7 +1300,7 @@ main() {
 		name=$(module_name "$file")
 		need "$NOAFS"
 		need setsid
-		launch_module 0 "$file" "$name" "$@"
+		launch_module 0 "$file" "$name" 0 "$@"
 		exit $?
 		;;
 	--enter)
