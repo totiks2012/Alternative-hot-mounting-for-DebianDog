@@ -1,0 +1,1364 @@
+#!/bin/sh
+# shellcheck disable=SC3043
+# pm-tui — minimal fzf frontend + launcher/watcher for noafs.
+#
+# Contract:
+#   * check/mount the module, locate its .desktop, resolve Exec, launch it;
+#   * run-as-puppy is used when present;
+#   * one one-shot watcher per module instance under /run/noafs-tui/<mod>.lock;
+#   * the watcher never uses lazy unmount and retries on EBUSY.
+
+set -u
+umask 022
+
+PROG=pm-tui
+SELF=$(realpath -e -- "$0") || SELF=$0
+NOAFS=${NOAFS:-noafs}
+APT2MOD=${APT2MOD:-pm-apt}
+MODULE_DIR=${PMPLUG_MODULE_DIR:-${HOME:-/root}/modules}
+RUN_DIR=${PMPLUG_RUN_DIR:-/run/noafs-tui}
+NOAFS_RUN=${NOAFS_RUN:-/run/noafs}
+IDLE_SECONDS=${PMPLUG_IDLE_SECONDS:-60}
+POLL_SECONDS=${PMPLUG_POLL_SECONDS:-2}
+RUN_AS_PUPPY=${PMPLUG_RUN_AS_PUPPY:-/usr/local/bin/run-as-puppy}
+AUTOSTART_FILE=${PMPLUG_AUTOSTART_FILE:-${XDG_CONFIG_HOME:-${HOME:-/root}/.config}/autostart/noafs-autoload.desktop}
+NOAFS_AUTOLOAD=${NOAFS_AUTOLOAD:-/etc/noafs/autoload}
+AUTOLOAD_LOG=${NOAFS_AUTOLOAD_LOG:-/var/log/noafs-autoload.log}
+TAB=$(printf '\t')
+BRIDGE_CACHE_NAME=
+BRIDGE_CACHE=
+BRIDGE_CACHE_OK=0
+CREATE_ENTRY='+ create module from apt'
+REFRESH_ENTRY='~ refresh active projections'
+
+usage() {
+	cat <<EOF
+Usage:
+  $PROG                          interactive fzf manager
+  $PROG --list                   list modules in the module directory
+  $PROG --run MODULE [-- ARGS...]  mount if needed, launch (no watcher)
+  $PROG --enter MODULE [-- CMD...]  run CMD in projection (foreground, for TUI)
+  $PROG --export MODULE          publish host .desktop entry or CLI wrapper
+  $PROG --autoload-add MODULE    add MODULE to noafs autoload
+  $PROG --autoload-remove MODULE remove MODULE from noafs autoload
+  $PROG --help
+
+Environment:
+  PMPLUG_MODULE_DIR   module directory (default: ~/modules)
+  NOAFS               noafs command (default: noafs)
+  NOAFS_RUN           noafs state dir (default: /run/noafs)
+  NOAFS_AUTOLOAD      noafs autoload list (default: /etc/noafs/autoload)
+  NOAFS_AUTOLOAD_LOG  autostart log (default: /var/log/noafs-autoload.log)
+  PMPLUG_BIN_DIR      CLI wrapper dir (default: /usr/local/bin)
+  PMPLUG_RUN_DIR      runtime state (default: /run/noafs-tui)
+  PMPLUG_AUTOSTART_FILE autostart entry (default: ~/.config/autostart/noafs-autoload.desktop)
+  PMPLUG_IDLE_SECONDS deferred unmount delay (default: 60)
+  PMPLUG_POLL_SECONDS busy poll interval (default: 2)
+  PMPLUG_RUN_AS_PUPPY GUI launcher (default: /usr/local/bin/run-as-puppy)
+  APT2MOD             module builder command (default: pm-apt)
+EOF
+}
+
+err() { printf '%s: error: %s\n' "$PROG" "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+die() { local code="$1"; shift; err "$*"; exit "$code"; }
+
+require_root() {
+	[ "$(id -u)" -eq 0 ] && return 0
+	if command -v pkexec >/dev/null 2>&1; then
+		exec pkexec "$SELF" "$@"
+	fi
+	if command -v sudo >/dev/null 2>&1; then
+		exec sudo "$SELF" "$@"
+	fi
+	die 2 "root privileges required"
+}
+
+need() {
+	command -v "$1" >/dev/null 2>&1 || die 2 "required command not found: $1"
+}
+
+module_name() {
+	local base="${1##*/}"
+	base=${base%.*}
+	printf '%s' "$base" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_'
+}
+
+list_modules() {
+	local file
+	for file in "$MODULE_DIR"/*.sb "$MODULE_DIR"/*.squashfs; do
+		[ -f "$file" ] || continue
+		printf '%s\n' "${file##*/}"
+	done | LC_ALL=C sort
+}
+
+is_applied() { "$NOAFS" list 2>/dev/null | grep -qxF -- "$1"; }
+
+applied_names() { "$NOAFS" list 2>/dev/null | LC_ALL=C sort; }
+
+# ---------------------------------------------------------------------------
+# Autoload: the persistent module list is owned by noafs; pm-tui only toggles
+# entries and maintains the XDG autostart launcher that runs noafs --autoload
+# when the desktop session starts.
+# ---------------------------------------------------------------------------
+
+autoload_entries() { "$NOAFS" autoload-list 2>/dev/null; }
+
+is_autoloaded() {
+	autoload_entries |
+		awk -F "$TAB" -v n="$1" '$1 == n { found = 1 } END { exit !found }'
+}
+
+noafs_bin() {
+	local bin
+	bin=$(command -v -- "$NOAFS" 2>/dev/null) || bin=$NOAFS
+	case $bin in
+	/*) printf '%s\n' "$bin" ;;
+	*) printf '%s\n' /usr/local/bin/noafs ;;
+	esac
+}
+
+autostart_write() {
+	local dir file bin tmp
+	bin=$(noafs_bin)
+	file=$AUTOSTART_FILE
+	case $file in
+	*/*) dir=${file%/*} ;;
+	*) dir=. ;;
+	esac
+	mkdir -p -- "$dir" || return 1
+	tmp=$file.tmp.$$
+	if ! {
+		printf '[Desktop Entry]\n'
+		printf 'Type=Application\n'
+		printf 'Name=noafs autoload\n'
+		printf 'Comment=Apply modules listed in the noafs autoload file\n'
+		printf 'Exec=sh -c "NOAFS_AUTOLOAD=%s %s --autoload >>%s 2>&1"\n' \
+			"'$NOAFS_AUTOLOAD'" "$bin" "'$AUTOLOAD_LOG'"
+		printf 'Terminal=false\n'
+		printf 'NoDisplay=true\n'
+		printf 'X-GNOME-Autostart-enabled=true\n'
+	} >"$tmp"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	if ! mv -f -- "$tmp" "$file"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	return 0
+}
+
+autostart_remove() {
+	rm -f -- "$AUTOSTART_FILE"
+}
+
+# Recreate the autostart launcher when the list has entries, remove a stale
+# launcher when it does not.
+autostart_sync() {
+	local entries
+	entries=$(autoload_entries) || entries=
+	if [ -n "$entries" ]; then
+		autostart_write || {
+			warn "cannot write autostart entry: $AUTOSTART_FILE"
+			return 1
+		}
+	else
+		autostart_remove
+	fi
+	return 0
+}
+
+autoload_add_module() {
+	local file="$1" name="$2"
+	"$NOAFS" autoload-add "$file" "$name" || return $?
+	if ! autostart_write; then
+		warn "cannot write autostart entry: $AUTOSTART_FILE"
+		return 1
+	fi
+	return 0
+}
+
+autoload_remove_module() {
+	local name="$1" entries
+	"$NOAFS" autoload-remove "$name" || return $?
+	entries=$(autoload_entries) || entries=
+	[ -n "$entries" ] || autostart_remove
+	return 0
+}
+
+# Recreate every active projection so long-lived mount namespaces stop using
+# cached copies of freshly updated tools (noafs/pm-tui live under /usr).
+refresh_projections() {
+	local reg="${NOAFS_RUN%/}/registry" names name source rc=0 drc
+	if ! names=$(applied_names) || [ -z "$names" ]; then
+		printf '%s: no active projections to refresh\n' "$PROG" >&2
+		return 0
+	fi
+	for name in $names; do
+		source=$(awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' "$reg" 2>/dev/null)
+		if [ -z "$source" ]; then
+			warn "no recorded source for $name"
+			continue
+		fi
+		"$NOAFS" drop "$name"
+		drc=$?
+		if [ "$drc" -ne 0 ]; then
+			rc=$drc
+			warn "cannot refresh $name (still in use?)"
+			continue
+		fi
+		if "$NOAFS" apply "$source" "$name"; then
+			export_module_desktop "$name" ||
+				warn "cannot publish desktop entry: $name"
+			printf '%s: refreshed %s\n' "$PROG" "$name" >&2
+		else
+			rc=$?
+			err "cannot re-apply $name from $source"
+		fi
+	done
+	return "$rc"
+}
+
+module_tree_root() {
+	local base dir count=0 wrapper=
+	base=$("$NOAFS" path "$1" 2>/dev/null) || return 1
+	for dir in etc opt usr home root srv var; do
+		[ -d "$base/$dir" ] && {
+			printf '%s\n' "$base"
+			return 0
+		}
+	done
+	for dir in "$base"/*; do
+		[ -d "$dir" ] || continue
+		count=$((count + 1))
+		wrapper=$dir
+	done
+	if [ "$count" -eq 1 ] && [ -n "$wrapper" ]; then
+		for dir in etc opt usr home root srv var; do
+			[ -d "$wrapper/$dir" ] && {
+				printf '%s\n' "$wrapper"
+				return 0
+			}
+		done
+	fi
+	printf '%s\n' "$base"
+}
+
+# ---------------------------------------------------------------------------
+# .noafs-bridge — entry points and environment written by pm-apt at build
+# time.  When present it replaces every layout guess (primary_desktop,
+# module_command, plain Exec scanning).  Old modules without it keep using
+# the fallback path unchanged.
+# ---------------------------------------------------------------------------
+
+bridge_manifest_file() {
+	local name="$1" root="${2:-}" file base
+	if [ -z "$root" ]; then
+		root=$(module_tree_root "$name") || return 1
+	fi
+	file=${root%/}/.noafs-bridge
+	if [ ! -f "$file" ] || [ -L "$file" ]; then
+		base=$("$NOAFS" path "$name" 2>/dev/null) || return 1
+		file=${base%/}/.noafs-bridge
+	fi
+	[ -f "$file" ] && [ ! -L "$file" ] || return 1
+	printf '%s\n' "$file"
+}
+
+# Validated records come from noafs, which owns the format check.  Cache the
+# result for the lifetime of this process: resolve_launch/render_* call it
+# several times and must not re-enter noafs for every lookup.
+bridge_records() {
+	local name="$1"
+	if [ "$BRIDGE_CACHE_NAME" = "$name" ]; then
+		printf '%s\n' "$BRIDGE_CACHE"
+		return "$BRIDGE_CACHE_OK"
+	fi
+	BRIDGE_CACHE_NAME=$name
+	if BRIDGE_CACHE=$("$NOAFS" bridges "$name" 2>/dev/null); then
+		BRIDGE_CACHE_OK=0
+	else
+		BRIDGE_CACHE=
+		BRIDGE_CACHE_OK=1
+	fi
+	printf '%s\n' "$BRIDGE_CACHE"
+	return "$BRIDGE_CACHE_OK"
+}
+
+bridge_available() {
+	local name="$1" root="${2:-}"
+	bridge_manifest_file "$name" "$root" >/dev/null 2>&1
+}
+
+bridge_value() {
+	local name="$1" type="$2"
+	bridge_records "$name" |
+		awk -F"$TAB" -v t="$type" '$1 == t { print $3; exit }'
+}
+
+desktop_value() {
+	awk -v key="$2" '
+		{ sub(/\r$/, "") }
+		/^\[/ { in_desktop = ($0 == "[Desktop Entry]"); next }
+		in_desktop && index($0, key "=") == 1 {
+			print substr($0, length(key) + 2)
+			exit
+		}
+	' "$1"
+}
+
+desktop_exec_tokens() {
+	printf '%s\n' "$1" | awk '
+		BEGIN { sq = sprintf("%c", 39) }
+		{
+			text = $0
+			token = ""
+			quote = ""
+			for (i = 1; i <= length(text); i++) {
+				char = substr(text, i, 1)
+				if (quote == "\"") {
+					if (char == "\\") {
+						i++
+						token = token substr(text, i, 1)
+					} else if (char == "\"") {
+						quote = ""
+					} else {
+						token = token char
+					}
+				} else if (quote == sq) {
+					if (char == sq) {
+						quote = ""
+					} else {
+						token = token char
+					}
+				} else if (char == " " || char == "\t") {
+					if (token != "") {
+						print token
+						token = ""
+					}
+				} else if (char == "\"" || char == sq) {
+					quote = char
+				} else if (char == "\\") {
+					i++
+					token = token substr(text, i, 1)
+				} else {
+					token = token char
+				}
+			}
+			if (token != "") print token
+		}
+	' | awk '
+		{
+			gsub(/%%/, "\001")
+			gsub(/%[fFuUdDnNickvm]/, "")
+			gsub(/\001/, "%")
+			if ($0 != "") print
+		}
+	'
+}
+
+# A CLI bridge wrapper is a host launcher written by pm-tui itself; it must never
+# be resolved as the module's real command (that would recurse into itself).
+is_cli_bridge() {
+	head -c 256 -- "$1" 2>/dev/null | grep -q 'pm-tui CLI bridge'
+}
+
+resolve_exec() {
+	local root="$1" cmd="$2" candidate
+	case $cmd in
+	*/*)
+		if [ -x "$cmd" ] && ! is_cli_bridge "$cmd"; then
+			printf '%s\n' "$cmd"
+			return 0
+		fi
+		if [ -x "$root$cmd" ] && ! is_cli_bridge "$root$cmd"; then
+			printf '%s\n' "$root$cmd"
+			return 0
+		fi
+		;;
+	*)
+		candidate=$(command -v -- "$cmd" 2>/dev/null) || candidate=
+		if [ -n "$candidate" ] && [ -x "$candidate" ] &&
+			! is_cli_bridge "$candidate"; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+		for candidate in "$root/usr/bin/$cmd" "$root/usr/sbin/$cmd" \
+			"$root/bin/$cmd" "$root/sbin/$cmd" "$root/usr/games/$cmd" \
+			"$root"/opt/*/bin/"$cmd"; do
+			if [ -x "$candidate" ] && ! is_cli_bridge "$candidate"; then
+				printf '%s\n' "$candidate"
+				return 0
+			fi
+		done
+		;;
+	esac
+	return 1
+}
+
+# Prints the resolved argv for a .desktop file: the command token is replaced
+# by its executable path, every other token (including env/assignments) stays.
+desktop_launch_argv() {
+	local file="$1" root="$2" line tokens cmd_ln cmd exe n=0 token
+	line=$(desktop_value "$file" Exec)
+	[ -n "$line" ] || return 1
+	tokens=$(desktop_exec_tokens "$line")
+	[ -n "$tokens" ] || return 1
+	cmd_ln=$(printf '%s\n' "$tokens" | awk '
+		/^[A-Za-z_][A-Za-z0-9_]*=/ { next }
+		/(^|\/)env$/ { next }
+		{ print NR; exit }
+	')
+	[ -n "$cmd_ln" ] || return 1
+	cmd=$(printf '%s\n' "$tokens" | awk -v n="$cmd_ln" 'NR == n { print; exit }')
+	exe=$(resolve_exec "$root" "$cmd") || return 1
+	printf '%s\n' "$tokens" | while IFS= read -r token; do
+		n=$((n + 1))
+		if [ "$n" -eq "$cmd_ln" ]; then
+			printf '%s\n' "$exe"
+		else
+			printf '%s\n' "$token"
+		fi
+	done
+}
+
+module_command() {
+	local name="$1" root="$2" base
+	for base in "$name" "${name%-[0-9]*}"; do
+		resolve_exec "$root" "$base" && return 0
+	done
+	return 1
+}
+
+desktop_files() {
+	local name="$1" root dir file
+	root=$(module_tree_root "$name")
+	for dir in "$root/usr/share/applications" \
+		"$root/usr/local/share/applications" \
+		"$root"/opt/*/share/applications; do
+		[ -d "$dir" ] || continue
+		for file in "$dir"/*.desktop; do
+			[ -f "$file" ] || continue
+			printf '%s\n' "$file"
+		done
+	done
+}
+
+select_desktop() {
+	local name="$1" list count desktop
+	list=$(desktop_files "$name")
+	count=$(printf '%s\n' "$list" | awk 'NF { n++ } END { print n + 0 }')
+	if [ "$count" -eq 0 ]; then
+		return 1
+	fi
+	if [ "$count" -eq 1 ]; then
+		printf '%s\n' "$list" | awk 'NF { print; exit }'
+		return 0
+	fi
+	command -v fzf >/dev/null 2>&1 || return 2
+	desktop=$(printf '%s\n' "$list" | awk 'NF' |
+		fzf --reverse --prompt='desktop> ' --header='Enter - select, Esc - cancel' |
+		head -n 1) || return 2
+	[ -n "$desktop" ] || return 2
+	printf '%s\n' "$desktop"
+}
+
+# The module's .desktop and the merged MIME database live only inside the
+# projection namespace, so host tools (Thunar, xdg-open) never see them.
+# Publish a tiny launcher in the user's XDG applications dir whose Exec
+# re-enters the namespace through "pm-tui --run"; the module tree itself stays
+# isolated.
+
+desktop_body() {
+	awk '
+		{ sub(/\r$/, "") }
+		/^\[/ { in_desktop = ($0 == "[Desktop Entry]"); next }
+		in_desktop && /^[A-Za-z0-9_-]+(\[[^]]*\])?=/ {
+			key = $0
+			sub(/=.*/, "", key)
+			if (key == "Type" || key == "Exec" || key == "TryExec" ||
+				key == "Path" || key == "DBusActivatable" ||
+				key == "Hidden" || key == "Actions") next
+			print
+		}
+	' "$1"
+}
+
+# Pick the module's main .desktop without prompting: prefer NAME.desktop,
+# then the first non-service entry (gcr-* and similar are skipped).
+primary_desktop() {
+	local name="$1" list file
+	list=$(desktop_files "$name")
+	[ -n "$list" ] || return 1
+	for file in $list; do
+		[ "${file##*/}" = "$name.desktop" ] && {
+			printf '%s\n' "$file"
+			return 0
+		}
+	done
+	for file in $list; do
+		case ${file##*/} in
+		gcr-*) continue ;;
+		esac
+		printf '%s\n' "$file"
+		return 0
+	done
+	printf '%s\n' "$list" | awk 'NF { print; exit }'
+}
+
+# Render a host launcher from inside the namespace (the module tree, including
+# a loop-mounted squashfs, is visible only there).
+render_desktop() {
+	local name="$1" root desktop path
+	root=$(module_tree_root "$name") || return 1
+	if bridge_available "$name" "$root"; then
+		bridge_records "$name" >/dev/null || return 1
+		path=$(bridge_value "$name" desktop) || path=
+		# A manifest without desktop records means "no GUI entry"; never
+		# fall back to primary_desktop() for such a module.
+		[ -n "$path" ] || return 0
+		desktop=${root%/}$path
+		[ -f "$desktop" ] || return 1
+	else
+		desktop=$(primary_desktop "$name") || return 0
+	fi
+	printf '[Desktop Entry]\n'
+	printf 'Type=Application\n'
+	desktop_body "$desktop"
+	printf 'Exec="%s" --run %s -- %%f\n' "$SELF" "$name"
+}
+
+# Print the module's main command resolved inside the namespace (absolute path).
+render_cli() {
+	local name="$1" root path
+	root=$(module_tree_root "$name") || return 1
+	if bridge_available "$name" "$root"; then
+		bridge_records "$name" >/dev/null || return 1
+		path=$(bridge_value "$name" cli) || path=
+		[ -n "$path" ] || return 1
+		printf '%s\n' "$path"
+		return 0
+	fi
+	path=$(module_command "$name" "$root") || return 1
+	case $path in
+	"$root"/*) printf '%s\n' "${path#"$root"}" ;;
+	*) printf '%s\n' "$path" ;;
+	esac
+}
+
+# Publish one host CLI wrapper. Never shadows a real host command and never
+# points at another bridge.
+export_cli_wrapper() {
+	local name="$1" kmd="$2" target="$3" dir file tmp existing
+	[ -n "$kmd" ] && [ -n "$target" ] || return 1
+	dir=${PMPLUG_BIN_DIR:-/usr/local/bin}
+	mkdir -p -- "$dir" || return 1
+	file=$dir/$kmd
+	if [ "$target" = "$file" ] || is_cli_bridge "$target"; then
+		warn "refusing self-referential CLI bridge for $name"
+		return 0
+	fi
+	if [ -e "$file" ] &&
+		! grep -q 'pm-tui CLI bridge' "$file" 2>/dev/null; then
+		warn "not overwriting existing $file"
+		return 0
+	fi
+	existing=$(command -v "$kmd" 2>/dev/null) || existing=
+	if [ -n "$existing" ] && [ "$existing" != "$file" ]; then
+		return 0
+	fi
+	tmp=$file.tmp.$$
+	if ! {
+		printf '#!/bin/sh\n'
+		printf '# pm-tui CLI bridge for module %s\n' "$name"
+		printf 'exec "%s" --enter %s -- "%s" "$@"\n' "$SELF" "$name" "$target"
+	} >"$tmp"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	if ! chmod 0755 "$tmp"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	if ! mv -f -- "$tmp" "$file"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	return 0
+}
+
+# Publish host CLI wrapper(s) for a module without a .desktop, so commands can
+# be typed directly on the host and run in the projection in the foreground
+# (suitable for terminal/TUI tools).
+export_module_cli() {
+	local name="$1" root target kmd type extra rc=0
+	root=$(module_tree_root "$name") || return 1
+	if bridge_available "$name" "$root"; then
+		bridge_records "$name" >/dev/null || return 1
+		while IFS=$TAB read -r type kmd target extra || [ -n "${type:-}" ]; do
+			[ "$type" = cli ] || continue
+			[ -z "${extra:-}" ] || continue
+			export_cli_wrapper "$name" "$kmd" "$target" || rc=1
+		done <<EOF
+$(bridge_records "$name")
+EOF
+		return "$rc"
+	fi
+	target=$("$NOAFS" enter "$name" -- "$SELF" --render-cli "$name") || return 0
+	[ -n "$target" ] || return 0
+	kmd=${target##*/}
+	export_cli_wrapper "$name" "$kmd" "$target"
+}
+
+export_module_desktop() {
+	local name="$1" dir file tmp types type content
+	dir=${XDG_DATA_HOME:-${HOME:-/root}/.local/share}/applications
+	content=$("$NOAFS" enter "$name" -- "$SELF" --render-desktop "$name") ||
+		return 1
+	if [ -z "$content" ]; then
+		export_module_cli "$name"
+		return $?
+	fi
+	mkdir -p -- "$dir" || return 1
+	file=$dir/$name.desktop
+	tmp=$file.tmp.$$
+	if ! printf '%s\n' "$content" >"$tmp"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	if ! mv -f -- "$tmp" "$file"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	if command -v update-desktop-database >/dev/null 2>&1; then
+		update-desktop-database "$dir" >/dev/null 2>&1 || true
+	fi
+	types=$(printf '%s\n' "$content" | awk -F= '$1 == "MimeType" { print $2; exit }')
+	if [ -n "$types" ] && command -v xdg-mime >/dev/null 2>&1; then
+		printf '%s\n' "$types" | tr ';' '\n' | while IFS= read -r type; do
+			[ -n "$type" ] || continue
+			case $type in
+			*'*'*) continue ;;
+			esac
+			xdg-mime default "$name.desktop" "$type" >/dev/null 2>&1 || true
+		done
+	fi
+	# A manifest module may provide both a .desktop entry and CLI commands.
+	# Publish both automatically; export_module_cli never shadows host tools.
+	if bridge_available "$name"; then
+		export_module_cli "$name" ||
+			warn "cannot publish CLI bridge: $name"
+	fi
+	return 0
+}
+
+# Foreground run for terminal/TUI commands: apply if needed, run inside the
+# projection attached to the current terminal, then drop only if we mounted it.
+enter_foreground() {
+	local name="$1" file newly=0 rc
+	shift
+	[ "${1:-}" = -- ] && shift
+	[ "$#" -ge 1 ] || die 1 "no command given"
+	if ! is_applied "$name"; then
+		file=$(resolve_run_target "$name") ||
+			die 2 "module not found: $name"
+		"$NOAFS" apply "$file" "$name" || return $?
+		newly=1
+		export_module_desktop "$name" ||
+			warn "cannot publish entry: $name"
+	fi
+	"$NOAFS" enter "$name" -- "$@"
+	rc=$?
+	# Autoloaded modules stay mounted for the whole session.
+	if [ "$newly" = 1 ] && ! is_autoloaded "$name"; then
+		"$NOAFS" drop "$name" || warn "cannot drop $name"
+	fi
+	return "$rc"
+}
+
+module_run_dir() { printf '%s/%s\n' "$RUN_DIR" "$1"; }
+
+proc_starttime() {
+	awk '{ print $22 }' "/proc/$1/stat" 2>/dev/null
+}
+
+proc_matches() {
+	local pid="$1" start="$2" current
+	[ -n "$pid" ] && [ -d "/proc/$pid" ] || return 1
+	[ -n "$start" ] || return 1
+	current=$(proc_starttime "$pid") || return 1
+	[ "$current" = "$start" ]
+}
+
+module_busy() {
+	local name="$1" pid="${2:-}" start="${3:-}"
+	if [ -n "$pid" ]; then
+		if [ -n "$start" ]; then
+			proc_matches "$pid" "$start" && return 0
+		elif [ -d "/proc/$pid" ]; then
+			return 0
+		fi
+	fi
+	return 1
+}
+
+kill_old_watcher() {
+	local run="$1" pid='' start=''
+	[ -f "$run/watcher.pid" ] || return 0
+	read -r pid start <"$run/watcher.pid" || true
+	if proc_matches "$pid" "$start"; then
+		kill -KILL "$pid" 2>/dev/null || true
+	fi
+	rm -f -- "$run/watcher.pid"
+}
+
+write_file() {
+	local path="$1" value="$2" tmp
+	tmp=$path.tmp.$$
+	if ! printf '%s\n' "$value" >"$tmp" || ! mv -f -- "$tmp" "$path"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+}
+
+launch_abort() {
+	local name="$1" newly="$2" rc="$3"
+	if [ "$newly" = 1 ]; then
+		"$NOAFS" drop "$name" >/dev/null 2>&1 || true
+	fi
+	flock -u 9 2>/dev/null || true
+	exec 9>&-
+	return "$rc"
+}
+
+resolve_launch() {
+	local name="$1" root desktop argv='' drc path
+	root=$(module_tree_root "$name") || return 1
+	if bridge_available "$name" "$root"; then
+		bridge_records "$name" >/dev/null || return 1
+		path=$(bridge_value "$name" desktop) || path=
+		if [ -n "$path" ]; then
+			desktop=${root%/}$path
+			[ -f "$desktop" ] || return 1
+			argv=$(desktop_launch_argv "$desktop" "$root") || argv=
+		fi
+		if [ -z "$argv" ]; then
+			path=$(bridge_value "$name" cli) || path=
+			[ -n "$path" ] || return 1
+			argv=$path
+		fi
+		printf '%s\n' "$argv"
+		return 0
+	fi
+	drc=0
+	desktop=$(select_desktop "$name") || drc=$?
+	if [ "$drc" -eq 0 ]; then
+		argv=$(desktop_launch_argv "$desktop" "$root") || return 1
+	elif [ "$drc" -eq 1 ]; then
+		argv=$(module_command "$name" "$root") || return 1
+	else
+		# Several desktops and no interactive pick (e.g. launched from a
+		# file manager): fall back to the module's main .desktop.
+		desktop=$(primary_desktop "$name") || return 1
+		argv=$(desktop_launch_argv "$desktop" "$root") || return 1
+	fi
+	[ -n "$argv" ] || return 1
+	printf '%s\n' "$argv"
+}
+
+launch_module() {
+	local watch="$1" file="$2" name="$3"
+	shift 3
+	local run epoch instance rc newly=0 log app_pid app_start
+	local watcher_pid watcher_start argv args_file token
+	need setsid
+	need flock
+	need mktemp
+	run=$(module_run_dir "$name")
+	mkdir -p -- "$RUN_DIR" "$run" || {
+		err "cannot create runtime dir: $run"
+		return 1
+	}
+	log=$run/app.log
+	exec 9>>"$RUN_DIR/$name.lock" || {
+		err "cannot open lock: $RUN_DIR/$name.lock"
+		return 1
+	}
+	if ! flock -w 30 9; then
+		exec 9>&-
+		err "another launch is in progress: $name"
+		return 1
+	fi
+	kill_old_watcher "$run"
+	if ! is_applied "$name"; then
+		if ! "$NOAFS" apply "$file" "$name"; then
+			rc=$?
+			launch_abort "$name" "$newly" "$rc"
+			return $?
+		fi
+		newly=1
+	fi
+	if [ "$newly" = 1 ] || [ ! -f "${XDG_DATA_HOME:-${HOME:-/root}/.local/share}/applications/$name.desktop" ]; then
+		export_module_desktop "$name" ||
+			warn "cannot publish desktop entry: $name"
+	fi
+	args_file=$(mktemp "${TMPDIR:-/tmp}/pm-tui-args.XXXXXX") || {
+		launch_abort "$name" "$newly" 1
+		return $?
+	}
+	# Discovery must run inside the projection namespace: the raw module tree
+	# is only visible there, not in the host namespace.
+	argv=$("$NOAFS" enter "$name" -- "$SELF" --resolve "$name") || {
+		rm -f -- "$args_file"
+		err "cannot resolve launch command: $name"
+		launch_abort "$name" "$newly" 1
+		return $?
+	}
+	{
+		[ -n "$argv" ] && printf '%s\n' "$argv"
+		for token in "$@"; do
+			printf '%s\n' "$token"
+		done
+	} >"$args_file" || {
+		rm -f -- "$args_file"
+		launch_abort "$name" "$newly" 1
+		return $?
+	}
+	set --
+	while IFS= read -r token; do
+		[ -n "$token" ] || continue
+		set -- "$@" "$token"
+	done <"$args_file"
+	rm -f -- "$args_file"
+	if [ "$#" -eq 0 ]; then
+		err "empty launch command: $name"
+		launch_abort "$name" "$newly" 1
+		return $?
+	fi
+	epoch=0
+	if [ -f "$run/epoch" ]; then
+		read -r epoch <"$run/epoch" || true
+	fi
+	epoch=$((epoch + 1))
+	instance="$name:$$.$epoch"
+	if [ -x "$RUN_AS_PUPPY" ]; then
+		setsid env "PMPLUG_MODULE=$name" "PMPLUG_INSTANCE=$instance" \
+			"NOAFS_MODULE=$name" \
+			"$NOAFS" enter "$name" -- \
+			"$RUN_AS_PUPPY" env "PMPLUG_MODULE=$name" "PMPLUG_INSTANCE=$instance" \
+			"NOAFS_MODULE=$name" "$@" >>"$log" 2>&1 </dev/null 9>&- &
+	else
+		warn "$RUN_AS_PUPPY not found or not executable; launching as root"
+		setsid env "PMPLUG_MODULE=$name" "PMPLUG_INSTANCE=$instance" \
+			"NOAFS_MODULE=$name" \
+			"$NOAFS" enter "$name" -- "$@" >>"$log" 2>&1 </dev/null 9>&- &
+	fi
+	app_pid=$!
+	write_file "$run/epoch" "$epoch" || {
+		err "cannot write epoch: $run/epoch"
+		launch_abort "$name" "$newly" 1
+		return $?
+	}
+	app_start=$(proc_starttime "$app_pid") || app_start=
+	if [ "$watch" = 1 ]; then
+		setsid "$SELF" --idle-watch "$name" "$epoch" "$app_pid" "$app_start" \
+			</dev/null >>"$log" 2>&1 9>&- &
+		watcher_pid=$!
+		watcher_start=$(proc_starttime "$watcher_pid") || watcher_start=
+		printf '%s %s\n' "$watcher_pid" "$watcher_start" >"$run/watcher.pid" ||
+			err "cannot record watcher: $run/watcher.pid"
+	else
+		rm -f -- "$run/watcher.pid"
+	fi
+	flock -u 9
+	exec 9>&-
+	printf '%s: launched %s (pid %s, instance %s)\n' \
+		"$PROG" "$name" "$app_pid" "$instance" >&2
+	return 0
+}
+
+idle_watch() {
+	local name="$1" epoch="$2" app_pid="$3" app_start="$4"
+	local run current rc
+	run=$(module_run_dir "$name")
+	trap 'exit 0' INT TERM HUP
+	while :; do
+		while module_busy "$name" "$app_pid" "$app_start"; do
+			current=
+			if [ -f "$run/epoch" ]; then read -r current <"$run/epoch" || true; fi
+			[ "$current" = "$epoch" ] || exit 0
+			sleep "$POLL_SECONDS"
+		done
+		sleep "$IDLE_SECONDS"
+		exec 9>>"$RUN_DIR/$name.lock" || exit 0
+		if ! flock -w 30 9; then
+			exec 9>&-
+			exit 0
+		fi
+		current=
+		if [ -f "$run/epoch" ]; then read -r current <"$run/epoch" || true; fi
+		if [ "$current" != "$epoch" ]; then
+			flock -u 9
+			exec 9>&-
+			exit 0
+		fi
+		if ! is_applied "$name"; then
+			flock -u 9
+			exec 9>&-
+			exit 0
+		fi
+		if module_busy "$name" "$app_pid" "$app_start"; then
+			flock -u 9
+			exec 9>&-
+			continue
+		fi
+		# A module selected for autoload is meant to stay available for
+		# the session; closing its application must not unmount it.
+		if is_autoloaded "$name"; then
+			flock -u 9
+			exec 9>&-
+			exit 0
+		fi
+		"$NOAFS" drop "$name"
+		rc=$?
+		flock -u 9
+		exec 9>&-
+		[ "$rc" -eq 0 ] && exit 0
+		[ "$rc" -eq 4 ] || exit "$rc"
+	done
+}
+
+resolve_run_target() {
+	local arg="$1" candidate
+	case $arg in
+	*/*) candidate=$arg ;;
+	*) candidate=$MODULE_DIR/$arg ;;
+	esac
+	if [ -f "$candidate" ]; then
+		printf '%s\n' "$candidate"
+		return 0
+	fi
+	case $arg in
+	*.sb | *.squashfs) return 1 ;;
+	esac
+	for candidate in "$MODULE_DIR/$arg.sb" "$MODULE_DIR/$arg.squashfs"; do
+		if [ -f "$candidate" ]; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+status_preview() {
+	local selected="$1" name names
+	if [ "$selected" = "$CREATE_ENTRY" ]; then
+		printf 'Create a module from apt\n\n'
+		printf 'The package is selected from the full apt list in fzf.\n'
+		printf 'Tab - select several packages, Enter - confirm.\n'
+		printf 'Only the requested package and missing dependencies\n'
+		printf 'are downloaded; .deb files are unpacked with dpkg-deb -x.\n'
+		printf 'fonts/locale/doc/man are removed for compactness,\n'
+		printf 'then mksquashfs packs the module.\n\n'
+		printf 'Result: %s/<name>.squashfs\n' "$MODULE_DIR"
+		printf 'The module can be mounted immediately after the build.\n'
+		return 0
+	fi
+	if [ "$selected" = "$REFRESH_ENTRY" ]; then
+		printf 'Refresh active projections\n\n'
+		printf 'Recreates the namespace of every projection:\n'
+		printf 'drop + apply, then publishes .desktop/MIME entries.\n'
+		printf 'Use this after updating /usr/local/bin/noafs or pm-tui.\n'
+		printf 'Busy projections (application running) are skipped.\n'
+		return 0
+	fi
+	name=$(module_name "$selected")
+	printf 'Module: %s\n' "$selected"
+	printf 'File:   %s\n' "$MODULE_DIR/$selected"
+	if is_applied "$name"; then
+		printf 'State:  applied\n'
+	else
+		printf 'State:  not applied\n'
+	fi
+	if is_autoloaded "$name"; then
+		printf 'Autoload: yes\n'
+	else
+		printf 'Autoload: no\n'
+	fi
+	printf '\nActive projections:\n'
+	if names=$(applied_names); then
+		if [ -n "$names" ]; then
+			printf '%s\n' "$names" | awk '{ print "  " $0 }'
+		else
+			printf '  (none)\n'
+		fi
+	else
+		printf '  (noafs list failed)\n'
+	fi
+}
+
+pause() {
+	printf 'Press Enter to continue...' >&2
+	IFS= read -r _
+}
+
+# Package names known to apt, sorted once so the fzf list is deterministic.
+apt_packages() {
+	apt-cache pkgnames 2>/dev/null | LC_ALL=C sort -u
+}
+
+create_module_flow() {
+	local packages name default_name display comp answer rc choice
+	if ! command -v "$APT2MOD" >/dev/null 2>&1; then
+		err "required command not found: $APT2MOD"
+		pause
+		return 1
+	fi
+	if command -v apt-cache >/dev/null 2>&1; then
+		packages=$(apt_packages | fzf --reverse --multi \
+			--prompt='package> ' \
+			--header='Enter - select, Tab - multiple, Esc - cancel') ||
+			return 0
+	else
+		printf 'APT packages (space-separated, pkg=version allowed): ' >&2
+		IFS= read -r packages || return 0
+	fi
+	[ -n "$packages" ] || {
+		err "empty package list"
+		pause
+		return 1
+	}
+	packages=$(printf '%s\n' "$packages" | tr '\n' ' ' |
+		sed 's/[[:space:]]*$//')
+	default_name=$(printf '%s' "$packages" | LC_ALL=C tr -s '[:space:]' '_' |
+		LC_ALL=C tr -c 'A-Za-z0-9._+-' '_' | sed 's/_*$//')
+	printf 'Module name [%s]: ' "$default_name" >&2
+	IFS= read -r name || return 0
+	[ -n "$name" ] || name=$default_name
+	case $name in
+	*.sb | *.squashfs) display=$name ;;
+	*) display=$name.squashfs ;;
+	esac
+	if ! comp=$(printf 'xz\ngzip\nlz4\n' | fzf --reverse \
+		--prompt='compression> ' \
+		--header='Enter - select compression, Esc - cancel'); then
+		return 0
+	fi
+	printf '\nPackages: %s\nModule: %s/%s\nCompression: %s\n\n' \
+		"$packages" "$MODULE_DIR" "$display" "$comp" >&2
+	if ! answer=$(printf 'Create\nCancel\n' | fzf --reverse \
+		--prompt='build> ' \
+		--header='Enter - confirm, Esc - cancel'); then
+		return 0
+	fi
+	[ "$answer" = 'Create' ] || return 0
+
+	set -f
+	# shellcheck disable=SC2086
+	set -- $packages
+	set +f
+	printf '\nBuild: %s\n\n' "$display" >&2
+	if "$APT2MOD" --name "$name" --out "$MODULE_DIR" --comp "$comp" -- "$@"; then
+		rc=0
+	else
+		rc=$?
+	fi
+	printf '\nResult: exit %s\n' "$rc" >&2
+	if [ "$rc" -eq 0 ] && [ -f "$MODULE_DIR/$display" ]; then
+		if choice=$(printf 'Mount\nNot now\n' | fzf --reverse \
+			--prompt='ready> ' \
+			--header='Enter - action, Esc - skip'); then
+			if [ "$choice" = 'Mount' ]; then
+				printf '\nApply: %s\n\n' "$MODULE_DIR/$display" >&2
+				if "$NOAFS" apply "$MODULE_DIR/$display"; then
+					rc=0
+					export_module_desktop "$(module_name "$display")" ||
+						warn "cannot publish desktop entry: $display"
+				else
+					rc=$?
+				fi
+			fi
+			printf 'Result: exit %s\n' "$rc" >&2
+		fi
+	fi
+	pause
+}
+
+# Remove host artifacts produced by pm-tui/noafs for one module.  Only files
+# carrying our own bridge header are touched, so unrelated host commands and
+# user .desktop entries are never removed.
+remove_module_bridges() {
+	local name="$1" dir file desktop
+	for dir in "${PMPLUG_BIN_DIR:-/usr/local/bin}" /usr/local/bin \
+		"${HOME:-/root}/.local/bin-noafs"; do
+		[ -d "$dir" ] || continue
+		for file in "$dir"/*; do
+			[ -f "$file" ] || continue
+			if grep -Fqx -- "# pm-tui CLI bridge for module $name" "$file" 2>/dev/null ||
+				grep -Fqx -- "# noafs bridge for module $name" "$file" 2>/dev/null; then
+				rm -f -- "$file" ||
+					warn "cannot remove bridge: $file"
+			fi
+		done
+	done
+	desktop=${XDG_DATA_HOME:-${HOME:-/root}/.local/share}/applications/$name.desktop
+	if [ -f "$desktop" ] &&
+		grep -Fq -- "--run $name --" "$desktop" 2>/dev/null &&
+		grep -Fq -- "/pm-tui" "$desktop" 2>/dev/null; then
+		rm -f -- "$desktop" ||
+			warn "cannot remove desktop entry: $desktop"
+	fi
+	return 0
+}
+
+# Best-effort desktop notification; never affects the delete result.
+notify_send() {
+	command -v notify-send >/dev/null 2>&1 || return 0
+	notify-send --app-name="$PROG" --icon=user-trash \
+		"Module deleted" "$1" >/dev/null 2>&1 || true
+	return 0
+}
+
+# Alt+D: strict unmount first (a busy module is not deleted), then remove the
+# module file from MODULE_DIR and clean the bridges generated for it.
+delete_module_flow() {
+	local selected="$1" name file
+	case $selected in
+	'' | "$CREATE_ENTRY" | "$REFRESH_ENTRY") return 0 ;;
+	esac
+	case $selected in
+	*/*)
+		warn "refusing to delete unexpected module name: $selected"
+		return 1
+		;;
+	esac
+	name=$(module_name "$selected")
+	file=$MODULE_DIR/$selected
+	if [ ! -f "$file" ]; then
+		warn "module not found: $file"
+		return 1
+	fi
+	if is_applied "$name"; then
+		if ! "$NOAFS" drop "$name"; then
+			err "cannot unmount $name; module was not deleted"
+			return 1
+		fi
+	fi
+	if is_autoloaded "$name"; then
+		autoload_remove_module "$name" ||
+			warn "cannot remove from autoload: $name"
+	fi
+	remove_module_bridges "$name"
+	if ! rm -f -- "$file"; then
+		err "cannot delete module: $file"
+		return 1
+	fi
+	printf '%s: deleted module %s\n' "$PROG" "$selected" >&2
+	notify_send "$selected deleted from $MODULE_DIR"
+	return 0
+}
+
+main_loop() {
+	local selection name file answer rc mounted plug_label autoload_label
+	local response key
+	need fzf
+	while :; do
+		response=$( { printf '%s\n' "$CREATE_ENTRY"; printf '%s\n' "$REFRESH_ENTRY"; list_modules; } |
+			fzf --reverse \
+				--expect=alt-d \
+				--prompt='module> ' \
+				--header='Enter - actions, Alt+D - delete module, Esc - exit' \
+				--preview "$SELF --preview {}" \
+				--preview-window='right:50%:wrap') || return 0
+		[ -n "$response" ] || return 0
+		key=$(printf '%s\n' "$response" | sed -n '1p')
+		selection=$(printf '%s\n' "$response" | sed -n '2p')
+		[ -n "$selection" ] || continue
+		if [ "$key" = alt-d ]; then
+			if ! delete_module_flow "$selection"; then
+				pause
+			fi
+			continue
+		fi
+		if [ "$selection" = "$CREATE_ENTRY" ]; then
+			create_module_flow
+			continue
+		fi
+		if [ "$selection" = "$REFRESH_ENTRY" ]; then
+			if refresh_projections; then rc=0; else rc=$?; fi
+			printf '\nResult: exit %s\n' "$rc" >&2
+			pause
+			continue
+		fi
+		name=$(module_name "$selection")
+		file=$MODULE_DIR/$selection
+		if is_applied "$name"; then
+			mounted=1
+			plug_label='Unmount'
+		else
+			mounted=0
+			plug_label='Mount'
+		fi
+		if is_autoloaded "$name"; then
+			autoload_label='Remove from autoload'
+		else
+			autoload_label='Add to autoload'
+		fi
+		if ! answer=$(printf 'Launch\n%s\n%s\nCancel\n' \
+			"$plug_label" "$autoload_label" |
+			fzf --reverse --prompt="$name> " \
+				--header='Enter - action, Esc - cancel'); then
+			continue
+		fi
+		case $answer in
+		Launch)
+			if launch_module 1 "$file" "$name"; then rc=0; else rc=$?; fi
+			;;
+		"$plug_label")
+			if [ "$mounted" = 1 ]; then
+				if "$NOAFS" drop "$name"; then rc=0; else rc=$?; fi
+			else
+				if "$NOAFS" apply "$file" "$name"; then
+					rc=0
+					export_module_desktop "$name" ||
+						warn "cannot publish desktop entry: $name"
+				else
+					rc=$?
+				fi
+			fi
+			;;
+		"$autoload_label")
+			if [ "$autoload_label" = 'Add to autoload' ]; then
+				if autoload_add_module "$file" "$name"; then
+					# Autoload means "loaded at session start"; apply it
+					# now too, so the menu item has an immediate effect.
+					if "$NOAFS" apply "$file" "$name"; then
+						rc=0
+						export_module_desktop "$name" ||
+							warn "cannot publish desktop entry: $name"
+					else
+						rc=$?
+					fi
+				else
+					rc=$?
+				fi
+			else
+				if autoload_remove_module "$name"; then rc=0; else rc=$?; fi
+			fi
+			;;
+		*)
+			continue
+			;;
+		esac
+		printf '\nResult: exit %s\n' "$rc" >&2
+		pause
+	done
+}
+
+main() {
+	case ${1:-} in
+	--preview)
+		status_preview "${2:-}"
+		exit $?
+		;;
+	--resolve)
+		[ "$#" -ge 2 ] || exit 2
+		resolve_launch "$2"
+		exit $?
+		;;
+	--render-desktop)
+		[ "$#" -ge 2 ] || exit 2
+		render_desktop "$2"
+		exit $?
+		;;
+	--render-cli)
+		[ "$#" -ge 2 ] || exit 2
+		render_cli "$2"
+		exit $?
+		;;
+	--list)
+		list_modules
+		exit 0
+		;;
+	--run)
+		require_root "$@"
+		[ "$#" -ge 2 ] || die 1 "usage: $PROG --run MODULE [-- ARGS...]"
+		run_arg=$2
+		shift 2
+		[ "${1:-}" = "--" ] && shift
+		file=$(resolve_run_target "$run_arg") ||
+			die 2 "module not found: $run_arg"
+		name=$(module_name "$file")
+		need "$NOAFS"
+		need setsid
+		launch_module 0 "$file" "$name" "$@"
+		exit $?
+		;;
+	--enter)
+		require_root "$@"
+		[ "$#" -ge 2 ] || die 1 "usage: $PROG --enter MODULE [-- CMD...]"
+		name=$2
+		shift 2
+		need "$NOAFS"
+		enter_foreground "$name" "$@"
+		exit $?
+		;;
+	--export)
+		require_root "$@"
+		[ "$#" -ge 2 ] || die 1 "usage: $PROG --export MODULE"
+		file=$(resolve_run_target "$2") ||
+			die 2 "module not found: $2"
+		name=$(module_name "$file")
+		need "$NOAFS"
+		is_applied "$name" || die 2 "not applied: $name"
+		export_module_desktop "$name" ||
+			die 1 "cannot export desktop entry: $name"
+		printf '%s: exported %s\n' "$PROG" "$name" >&2
+		exit 0
+		;;
+	--autoload-add)
+		require_root "$@"
+		[ "$#" -ge 2 ] || die 1 "usage: $PROG --autoload-add MODULE"
+		file=$(resolve_run_target "$2") ||
+			die 2 "module not found: $2"
+		name=$(module_name "$file")
+		need "$NOAFS"
+		autoload_add_module "$file" "$name" ||
+			die 1 "cannot add to autoload: $name"
+		printf '%s: autoload on: %s\n' "$PROG" "$name" >&2
+		exit 0
+		;;
+	--autoload-remove)
+		require_root "$@"
+		[ "$#" -ge 2 ] || die 1 "usage: $PROG --autoload-remove MODULE"
+		name=$(module_name "$2")
+		need "$NOAFS"
+		autoload_remove_module "$name" ||
+			die 1 "cannot remove from autoload: $name"
+		printf '%s: autoload off: %s\n' "$PROG" "$name" >&2
+		exit 0
+		;;
+	--idle-watch)
+		[ "$#" -ge 5 ] || exit 2
+		idle_watch "$2" "$3" "$4" "$5"
+		exit $?
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	'') ;;
+	*)
+		die 1 "unknown option: $1"
+		;;
+	esac
+
+	require_root "$@"
+	need "$NOAFS"
+	mkdir -p -- "$MODULE_DIR" || die 2 "cannot create module directory: $MODULE_DIR"
+	autostart_sync || true
+	main_loop
+}
+
+main "$@"

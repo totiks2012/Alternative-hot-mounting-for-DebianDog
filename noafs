@@ -1,0 +1,1689 @@
+#!/bin/sh
+# shellcheck disable=SC3043
+# noafs — reversible layered projections via mount --bind in a private mount
+# namespace per projection.
+#
+# Scope:
+#   * mount a .squashfs image (or use a plain directory) read-only;
+#   * project its tree over the live root with mount --bind only;
+#   * every projection lives in its own mount namespace, so it never touches
+#     the host tree or another projection;
+#   * strict reverse unmount on drop (never lazy, never forced).
+#
+# State:
+#   $NOAFS_RUN/registry                 NAME<TAB>SOURCE<TAB>PID<TAB>START<TAB>NS_INODE
+#   $NOAFS_RUN/<NAME>/src               loop mount of a .squashfs (if image)
+#   $NOAFS_RUN/<NAME>/mounts.list       SRC<TAB>TARGET<TAB>CREATED journal
+#   $NOAFS_RUN/<NAME>/is_loop           1 when src is a loop mount
+#   $NOAFS_RUN/<NAME>/keeper.pid        namespace keeper pid
+#   $NOAFS_RUN/global.lock              flock serialising apply/drop
+#
+# Exit codes: 0 ok, 1 usage, 2 precondition, 3 mount/projection, 4 busy, 5 state.
+
+set -u
+umask 022
+
+PROG=noafs
+SELF=$(realpath -e -- "$0" 2>/dev/null) || SELF=$0
+ROOT=${NOAFS_ROOT:-}
+ROOT=${ROOT%/}
+RUN=${NOAFS_RUN:-/run/noafs}
+REGISTRY=$RUN/registry
+LOCKFILE=$RUN/global.lock
+LOCKWAIT=${NOAFS_LOCKWAIT:-30}
+AUTOLOAD=${NOAFS_AUTOLOAD:-/etc/noafs/autoload}
+MODULE_DIR=${NOAFS_MODULE_DIR:-${PMPLUG_MODULE_DIR:-${HOME:-/root}/modules}}
+TAB=$(printf '\t')
+BIND_COUNT=0
+
+EX_USAGE=1
+EX_PRECOND=2
+EX_MOUNT=3
+EX_BUSY=4
+EX_STATE=5
+
+# Top-level system trees that must never be projected over.  They are kernel
+# or runtime mounts and projecting into them would corrupt the namespace.
+SKIP_TOP=" proc sys dev run "
+
+log() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+err() { printf '%s: error: %s\n' "$PROG" "$*" >&2; }
+die() { local code="$1"; shift; err "$*"; exit "$code"; }
+
+usage() {
+	cat <<EOF
+Usage:
+  $PROG apply SOURCE [NAME]   mount SOURCE and project it in a private namespace
+  $PROG enter NAME -- CMD...  run CMD inside the projection namespace
+  $PROG drop NAME             strict reverse unmount of one projection
+  $PROG drop --all            strict reverse unmount of all projections
+  $PROG status                read-only report from the registry
+  $PROG list                  names of active projections
+  $PROG path NAME             print the module root of a projection
+  $PROG expose NAME [DIR]     create direct launchers in DIR (default ~/.local/bin-noafs)
+  $PROG bridges NAME          print the validated .noafs-bridge records of a projection
+  $PROG autoload              apply every module from the autoload list
+  $PROG --autoload            alias for autoload (used at desktop startup)
+  $PROG autoload-add SOURCE [NAME]   add SOURCE to the autoload list
+  $PROG autoload-remove NAME|SOURCE  remove an entry from the autoload list
+  $PROG autoload-list         print NAME<TAB>SOURCE autoload entries
+  $PROG help                  this help
+
+SOURCE may be a .squashfs image or a plain directory.
+NAME defaults to the image basename without its extension.
+
+Paths:
+  run dir:     $RUN
+  autoload:    $AUTOLOAD
+  module dir:  $MODULE_DIR (used to resolve bare names)
+
+Notes:
+  * Every projection has its own mount namespace; the host tree and other
+    projections are never touched.
+  * Applications must be started through "enter" to see the projection.
+  * "path" for an image projection prints /proc/<keeper>/root/... from the
+    host, so the module tree is still reachable without "enter".
+  * "expose" writes tiny launchers into DIR; each launcher enters the
+    projection itself, so commands run by name without a manual "enter".
+  * "bridges" shows the module's .noafs-bridge manifest (paths are inside
+    the projection namespace, never host paths).
+  * "apply" also publishes every path the module carries under root/ and
+    usr/local/ in the host namespace; "drop" removes those mounts.
+  * "drop" never uses lazy unmount.  A busy target returns code $EX_BUSY and
+    keeps the journal for a retry.
+EOF
+}
+
+require_root() {
+	[ "$(id -u)" -eq 0 ] && return 0
+	if command -v pkexec >/dev/null 2>&1; then
+		exec pkexec "$SELF" "$@"
+	fi
+	if command -v sudo >/dev/null 2>&1; then
+		exec sudo "$SELF" "$@"
+	fi
+	die "$EX_PRECOND" "root privileges required"
+}
+
+need() {
+	command -v "$1" >/dev/null 2>&1 || die "$EX_PRECOND" "required command not found: $1"
+}
+
+ensure_layout() {
+	need realpath
+	need mount
+	need umount
+	need mountpoint
+	need stat
+	need awk
+	need mkfifo
+	need flock
+	need readlink
+	mkdir -p -- "$RUN" || die "$EX_PRECOND" "cannot create run dir: $RUN"
+	: >>"$REGISTRY" || die "$EX_STATE" "cannot open registry: $REGISTRY"
+}
+
+acquire_global() {
+	local mode="$1"
+	need flock
+	exec 9>>"$LOCKFILE" || die "$EX_PRECOND" "cannot open lock: $LOCKFILE"
+	case $mode in
+	shared)
+		flock -s -w "$LOCKWAIT" 9 ||
+			die "$EX_PRECOND" "another noafs instance is running (lock: $LOCKFILE)"
+		;;
+	*)
+		flock -w "$LOCKWAIT" 9 ||
+			die "$EX_PRECOND" "another noafs instance is running (lock: $LOCKFILE)"
+		;;
+	esac
+}
+
+# Per-projection application lock: held shared by every process launched via
+# "enter" for its whole lifetime, so "drop" can tell whether the projection is
+# still in use without racing a new launch.
+acquire_app_shared() {
+	local path="$1"
+	exec 8>>"$path" || die "$EX_STATE" "cannot open app lock: $path"
+	flock -s -w "$LOCKWAIT" 8 ||
+		die "$EX_BUSY" "projection is being torn down: $path"
+}
+
+acquire_app_exclusive_nowait() {
+	local path="$1"
+	exec 8>>"$path" || return 1
+	if ! flock -n -x 8; then
+		exec 8>&-
+		return 1
+	fi
+	return 0
+}
+
+validate_name() {
+	case $1 in
+	'' | . | ..)
+		die "$EX_USAGE" "invalid projection name: '$1'"
+		;;
+	*[!A-Za-z0-9._-]*)
+		die "$EX_USAGE" "invalid projection name (use A-Z a-z 0-9 . _ -): '$1'"
+		;;
+	esac
+}
+
+default_name() {
+	local base="${1##*/}"
+	base=${base%.squashfs}
+	base=${base%.sfs}
+	base=${base%.sb}
+	base=${base%.img}
+	printf '%s\n' "$base"
+}
+
+registry_source() {
+	awk -F"$TAB" -v n="$1" '$1 == n { print $2; exit }' "$REGISTRY" 2>/dev/null
+}
+
+registry_line() {
+	awk -F"$TAB" -v n="$1" '$1 == n { print; exit }' "$REGISTRY" 2>/dev/null
+}
+
+registry_remove() {
+	local tmp="$REGISTRY.tmp.$$"
+	awk -F"$TAB" -v n="$1" '$1 != n' "$REGISTRY" >"$tmp" &&
+		mv -f -- "$tmp" "$REGISTRY"
+}
+
+registry_names_reverse() {
+	[ -f "$REGISTRY" ] || return 0
+	awk -F"$TAB" 'NF { print $1 }' "$REGISTRY" |
+		awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }'
+}
+
+proc_starttime() {
+	[ -r "/proc/$1/stat" ] || return 1
+	awk '{ print $22 }' "/proc/$1/stat" 2>/dev/null
+}
+
+ns_inode() {
+	stat -Lc %i -- "/proc/$1/ns/mnt" 2>/dev/null
+}
+
+# Find a live process that still sits in the projection namespace.  Prefer the
+# recorded keeper; fall back to scanning /proc by namespace inode if it died
+# while an application kept the namespace alive.
+find_ns_pid() {
+	local keeper="$1" start="$2" inode="$3" proc candidate
+	if [ -n "$keeper" ] && [ -d "/proc/$keeper" ] &&
+		[ "$(proc_starttime "$keeper")" = "$start" ] &&
+		[ "$(ns_inode "$keeper")" = "$inode" ]; then
+		printf '%s\n' "$keeper"
+		return 0
+	fi
+	[ -n "$inode" ] || return 1
+	for proc in /proc/[0-9]*; do
+		[ -r "$proc/ns/mnt" ] || continue
+		candidate=$(stat -Lc %i -- "$proc/ns/mnt" 2>/dev/null) || continue
+		if [ "$candidate" = "$inode" ]; then
+			printf '%s\n' "${proc##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ns_members() {
+	local inode="$1" proc candidate
+	[ -n "$inode" ] || return 1
+	for proc in /proc/[0-9]*; do
+		[ -r "$proc/ns/mnt" ] || continue
+		candidate=$(stat -Lc %i -- "$proc/ns/mnt" 2>/dev/null) || continue
+		[ "$candidate" = "$inode" ] && printf '%s\n' "${proc##*/}"
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Bridge manifest (.noafs-bridge)
+#
+# Generated by pm-apt inside the module root.  Three TAB-separated columns:
+#
+#   cli<TAB>NAME<TAB>/path/in/namespace
+#   desktop<TAB>ID.desktop<TAB>/path/in/namespace
+#   env<TAB>VAR<TAB>/path/in/namespace
+#
+# Every path must be absolute, stay below the module root and exist there.
+# "expose" and "enter" use this file instead of guessing the module layout.
+# ---------------------------------------------------------------------------
+
+bridge_manifest_path() {
+	local root="${1%/}"
+	[ -f "$root/.noafs-bridge" ] && [ ! -L "$root/.noafs-bridge" ] || return 1
+	printf '%s\n' "$root/.noafs-bridge"
+}
+
+# Collapse "." and ".." lexically.  A path may not escape /; relative
+# symlink targets such as ../share/tuxguitar/bin/tuxguitar.sh are valid.
+bridge_normalize_path() {
+	case $1 in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	printf '%s\n' "$1" | awk -F/ '
+		{
+			depth = 0
+			for (i = 1; i <= NF; i++) {
+				if ($i == "" || $i == ".") continue
+				if ($i == "..") {
+					if (depth == 0) exit 1
+					depth--
+					continue
+				}
+				comp[++depth] = $i
+			}
+			out = ""
+			for (i = 1; i <= depth; i++) out = out "/" comp[i]
+			if (out == "") out = "/"
+			print out
+		}
+	'
+}
+
+# Resolve one path below root.  Absolute and relative symlink targets are
+# re-rooted at root, so /usr/bin/java -> /usr/lib/jvm/... and
+# /usr/bin/tuxguitar -> ../share/... are checked inside the module tree and
+# can never escape to the host.
+bridge_resolve_path() {
+	local root="$1" path="$2" hops=0 target
+	path=$(bridge_normalize_path "$path") || return 1
+	while [ "$hops" -lt 16 ]; do
+		[ -L "$root$path" ] || break
+		target=$(readlink -- "$root$path") || return 1
+		case $target in
+		/*) path=$(bridge_normalize_path "$target") || return 1 ;;
+		*) path=$(bridge_normalize_path "${path%/*}/$target") || return 1 ;;
+		esac
+		hops=$((hops + 1))
+	done
+	[ "$hops" -lt 16 ] || return 1
+	printf '%s\n' "$path"
+	[ -e "$root$path" ]
+}
+
+bridge_validate() {
+	local root="$1" manifest="$2" type name value extra resolved rc=0
+	[ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+	while IFS=$TAB read -r type name value extra || [ -n "${type:-}" ]; do
+		case $type in
+		'' | '#'*) continue ;;
+		esac
+		if [ -n "${extra:-}" ]; then
+			warn "bridge: too many columns in $manifest"
+			rc=1
+			continue
+		fi
+		# No whitespace or glob characters: env values are later passed as
+		# single words to "env", so the format stays unambiguously flat.
+		case $name in
+		'' | .* | .. | *[[:space:]]* | */*)
+			warn "bridge: unsafe name in $manifest: '$name'"
+			rc=1
+			continue
+			;;
+		esac
+		case $value in
+		'' | *[[:space:]]* | *'*'* | *'?'* | *'['*)
+			warn "bridge: invalid value for '$name': $value"
+			rc=1
+			continue
+			;;
+		esac
+		case $type in
+		cli)
+			case $name in
+			'' | .* | -* | *[!A-Za-z0-9._+-]*)
+				warn "bridge: unsafe cli name: '$name'"
+				rc=1
+				continue
+				;;
+			esac
+			if ! resolved=$(bridge_resolve_path "$root" "$value"); then
+				warn "bridge: missing cli target: $value"
+				rc=1
+			elif [ ! -f "$root$resolved" ] || [ ! -x "$root$resolved" ]; then
+				warn "bridge: cli target is not executable: $value"
+				rc=1
+			fi
+			;;
+		desktop)
+			if [ -z "$name" ]; then
+				warn "bridge: empty desktop id"
+				rc=1
+				continue
+			fi
+			if ! resolved=$(bridge_resolve_path "$root" "$value"); then
+				warn "bridge: missing desktop target: $value"
+				rc=1
+			elif [ ! -f "$root$resolved" ]; then
+				warn "bridge: desktop target is not a file: $value"
+				rc=1
+			fi
+			;;
+		env)
+			case $name in
+			'' | [0-9]* | *[!A-Za-z0-9_]*)
+				warn "bridge: invalid env name: '$name'"
+				rc=1
+				continue
+				;;
+			esac
+			case $value in
+			'' | *' '* | *"$TAB"*)
+				warn "bridge: invalid env value for $name"
+				rc=1
+				continue
+				;;
+			esac
+			case $name in
+			JAVA_HOME | PYTHONPATH | LD_LIBRARY_PATH | PATH_PREPEND)
+				if ! resolved=$(bridge_resolve_path "$root" "$value"); then
+					warn "bridge: missing env path for $name: $value"
+					rc=1
+				elif [ ! -d "$root$resolved" ]; then
+					warn "bridge: env path is not a directory: $value"
+					rc=1
+				fi
+				;;
+			esac
+			;;
+		*)
+			warn "bridge: unknown record type: '$type'"
+			rc=1
+			;;
+		esac
+	done <"$manifest"
+	return "$rc"
+}
+
+# Space-separated NAME=VALUE assignments for "env".  Values are validated to
+# contain no whitespace, so word splitting is safe.  PATH_PREPEND keeps the
+# caller's PATH and puts the module directory in front of it.
+bridge_env_assignments() {
+	local root="$1" manifest type name value extra out=
+	manifest=$(bridge_manifest_path "$root") || return 0
+	bridge_validate "$root" "$manifest" >/dev/null 2>&1 || return 0
+	while IFS=$TAB read -r type name value extra || [ -n "${type:-}" ]; do
+		[ "$type" = env ] || continue
+		case $name in
+		PATH_PREPEND) out="$out PATH=$value:$PATH" ;;
+		*) out="$out $name=$value" ;;
+		esac
+	done <"$manifest"
+	printf '%s' "$out"
+}
+
+bridge_expose_cli() {
+	local outdir="$1" module="$2" manifest="$3" type name value extra rc=0
+	while IFS=$TAB read -r type name value extra || [ -n "${type:-}" ]; do
+		[ "$type" = cli ] || continue
+		expose_one "$outdir" "$module" "$name" "$value" || rc=1
+	done <"$manifest"
+	return "$rc"
+}
+
+cleanup_created() {
+	case $2 in
+	dir) rmdir -- "$1" 2>/dev/null || true ;;
+	file) rm -f -- "$1" 2>/dev/null || true ;;
+	esac
+}
+
+bind_object() {
+	local src="$1" target="$2" kind="$3" created=none dir
+	if [ "$kind" = dir ]; then
+		if [ -e "$target" ] || [ -L "$target" ]; then
+			if [ ! -d "$target" ]; then
+				warn "path type conflict: $target"
+				return 0
+			fi
+		else
+			mkdir -p -- "$target" || return 1
+			created="dir"
+		fi
+	else
+		if [ -e "$target" ] || [ -L "$target" ]; then
+			if [ -d "$target" ]; then
+				warn "path type conflict: $target"
+				return 0
+			fi
+			if mountpoint -q -- "$target"; then
+				warn "skipping existing mount point: $target"
+				return 0
+			fi
+		else
+			dir=${target%/*}
+			[ -n "$dir" ] || dir=/
+			mkdir -p -- "$dir" || return 1
+			: >"$target" || return 1
+			created="file"
+		fi
+	fi
+	if ! mount --bind "$src" "$target"; then
+		cleanup_created "$target" "$created"
+		err "failed to bind: $target"
+		return 1
+	fi
+	if ! mount --make-private -- "$target"; then
+		umount -- "$target" 2>/dev/null || true
+		cleanup_created "$target" "$created"
+		err "cannot make bind private: $target"
+		return 1
+	fi
+	printf '%s\t%s\n' "$target" "$created" >>"$JOURNAL" || return 1
+	BIND_COUNT=$((BIND_COUNT + 1))
+}
+
+overlay_object() {
+	local src="$1" target="$2" base="$3" upper work mode owner group
+	upper=$STATE_UPPER/$base
+	work=$STATE_WORK/$base
+	# overlayfs takes the merged root inode's metadata from upperdir.  Copy
+	# the live directory's mode and ownership there so the projection keeps
+	# e.g. /root as 0700 instead of exposing every merged top-level
+	# directory as 0777.  The owner still gets write access to the upper
+	# layer, which is what an unprivileged application needs.
+	mode=$(stat -c %a -- "$target") || return 1
+	owner=$(stat -c %u -- "$target") || return 1
+	group=$(stat -c %g -- "$target") || return 1
+	mkdir -p -- "$upper" "$work" || return 1
+	chown "$owner:$group" -- "$upper" || return 1
+	chmod "$mode" -- "$upper" || return 1
+	if ! mount -t overlay overlay \
+		-o "lowerdir=$src:$target,upperdir=$upper,workdir=$work" "$target"; then
+		err "failed to mount overlay: $target"
+		return 1
+	fi
+	if ! mount --make-private -- "$target"; then
+		umount -- "$target" 2>/dev/null || true
+		err "cannot make overlay private: $target"
+		return 1
+	fi
+	printf '%s\t%s\n' "$target" none >>"$JOURNAL" || return 1
+	BIND_COUNT=$((BIND_COUNT + 1))
+}
+
+# Project only the module's top-level entries.  A directory that already
+# exists in the live tree is merged with a single overlay mount (module over
+# system); a missing directory is a single bind.  This keeps the mount count
+# tiny instead of binding thousands of individual files.
+project_toplevel() {
+	local srcroot="$1" entry base src target resolved
+	for entry in "$srcroot"/* "$srcroot"/.[!.]* "$srcroot"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		base=${entry##*/}
+		case $base in
+		. | ..) continue ;;
+		esac
+		case $SKIP_TOP in
+		*" $base "*)
+			warn "skipping system path: /$base"
+			continue
+			;;
+		esac
+		src=$entry
+		if [ -L "$src" ]; then
+			resolved=$(realpath -e -- "$src" 2>/dev/null) || {
+				warn "skipping dangling symlink: /$base"
+				continue
+			}
+			case $resolved in
+			"$srcroot"/*) ;;
+			*)
+				warn "skipping symlink escaping source: /$base"
+				continue
+				;;
+			esac
+			src=$resolved
+		fi
+		target=$ROOT/$base
+		if [ -L "$target" ]; then
+			warn "skipping symlink target: /$base"
+			continue
+		fi
+		if [ -d "$src" ]; then
+			if [ -e "$target" ] && [ ! -d "$target" ]; then
+				warn "path type conflict: /$base"
+				continue
+			fi
+			if [ ! -e "$target" ]; then
+				bind_object "$src" "$target" dir || return 1
+			else
+				overlay_object "$src" "$target" "$base" || return 1
+			fi
+		elif [ -f "$src" ]; then
+			if [ -f "$target" ] && [ ! -L "$target" ] &&
+				cmp -s -- "$src" "$target"; then
+				continue
+			fi
+			bind_object "$src" "$target" file || return 1
+		fi
+	done
+	return 0
+}
+
+cleanup_placeholders() {
+	local state="$1" journal="$1/mounts.list" target created
+	[ -f "$journal" ] || return 0
+	# Files first, then directories deepest-first: robust to journal order.
+	while IFS=$TAB read -r target created; do
+		[ "$created" = file ] || continue
+		rm -f -- "$target" 2>/dev/null || true
+	done <"$journal"
+	awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' \
+		"$journal" >"$state/cleanup.todo"
+	while IFS=$TAB read -r target created; do
+		[ "$created" = dir ] || continue
+		rmdir -- "$target" 2>/dev/null || true
+	done <"$state/cleanup.todo"
+	rm -rf -- "$state/upper" "$state/work"
+	: >"$journal"
+}
+
+rollback() {
+	local state="$1" journal="$1/mounts.list" target created
+	[ -f "$journal" ] || return 0
+	awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' \
+		"$journal" >"$state/rollback.todo"
+	while IFS=$TAB read -r target created; do
+		[ -n "$target" ] || continue
+		mount --make-private -- "$target" 2>/dev/null || true
+		if umount -- "$target"; then
+			cleanup_created "$target" "$created"
+		else
+			warn "rollback: cannot unmount: $target"
+		fi
+	done <"$state/rollback.todo"
+	rm -rf -- "$state/upper" "$state/work"
+	: >"$journal"
+}
+
+# Compile the merged gsettings schema directory inside the namespace.  The
+# overlay already merges module and system *.gschema.xml; compiling writes a
+# fresh gschemas.compiled into the ephemeral upper layer so module schemas are
+# registered without hiding the system ones.
+compile_schemas() {
+	local srcroot="$1" schemas=/usr/share/glib-2.0/schemas
+	local moddir compiler candidate
+	moddir=$srcroot/usr/share/glib-2.0/schemas
+	set -- "$moddir/"*.gschema.xml "$moddir/"*.gschema.override
+	if [ ! -e "$1" ]; then
+		if [ -e "$moddir/gschemas.compiled" ]; then
+			warn "module ships gschemas.compiled without XML; module schemas will not be merged"
+		else
+			return 0
+		fi
+	fi
+	[ -d "$schemas" ] || return 0
+	compiler=$(command -v glib-compile-schemas 2>/dev/null) || compiler=
+	if [ -z "$compiler" ]; then
+		for candidate in /usr/lib/*/glib-2.0/glib-compile-schemas; do
+			[ -x "$candidate" ] && {
+				compiler=$candidate
+				break
+			}
+		done
+	fi
+	if [ -z "$compiler" ]; then
+		warn "glib-compile-schemas not found; gsettings schemas may be unavailable"
+		return 0
+	fi
+	if ! "$compiler" "$schemas"; then
+		warn "cannot compile gsettings schemas; system cache left untouched"
+	fi
+	return 0
+}
+
+# Compile the merged shared-mime-info database inside the namespace.  The
+# overlay already merges module and system package XML; compiling writes a
+# fresh mime.cache and the derived tables into the ephemeral upper layer, so
+# module MIME types are registered without hiding or touching the system cache.
+compile_mime() {
+	local srcroot="$1" mimedir=/usr/share/mime apps=/usr/share/applications
+	local compiler need_compile=0
+	set -- "$srcroot/usr/share/mime/packages/"*.xml
+	if [ -e "$1" ]; then
+		need_compile=1
+	elif [ -e "$srcroot/usr/share/mime/mime.cache" ]; then
+		warn "module ships mime.cache without XML; module MIME types will not be merged"
+		need_compile=1
+	fi
+	if [ "$need_compile" = 1 ] && [ -d "$mimedir" ]; then
+		compiler=$(command -v update-mime-database 2>/dev/null) || compiler=
+		if [ -z "$compiler" ]; then
+			warn "update-mime-database not found; MIME types may be unavailable"
+		elif ! "$compiler" "$mimedir"; then
+			warn "cannot update MIME database; system cache left untouched"
+		fi
+	fi
+	set -- "$srcroot/usr/share/applications/"*.desktop
+	if [ -e "$1" ] && command -v update-desktop-database >/dev/null 2>&1; then
+		update-desktop-database "$apps" ||
+			warn "cannot update desktop database; system cache left untouched"
+	fi
+	return 0
+}
+
+__apply() {
+	local name="$1" source="$2" state="$3" is_loop srcroot keeper start inode
+	JOURNAL=$state/mounts.list
+	STATE_UPPER=$state/upper
+	STATE_WORK=$state/work
+	: >"$JOURNAL" || return "$EX_STATE"
+	mkdir -p -- "$STATE_UPPER" "$STATE_WORK" || return "$EX_STATE"
+
+	if ! mount --make-rprivate /; then
+		err "cannot make root mount private"
+		return "$EX_MOUNT"
+	fi
+
+	if [ -f "$source" ]; then
+		mkdir -p -- "$state/src" || return "$EX_STATE"
+		if ! mount -o loop,ro -- "$source" "$state/src"; then
+			err "failed to mount source: $source"
+			return "$EX_MOUNT"
+		fi
+		is_loop=1
+		srcroot=$(realpath -e -- "$state/src") || return "$EX_PRECOND"
+	elif [ -d "$source" ]; then
+		is_loop=0
+		srcroot=$(realpath -e -- "$source") || return "$EX_PRECOND"
+	else
+		err "unsupported source: $source"
+		return "$EX_PRECOND"
+	fi
+	printf '%s\n' "$is_loop" >"$state/is_loop" || return "$EX_STATE"
+
+	BIND_COUNT=0
+	log "projecting: $name"
+	if ! project_toplevel "$srcroot"; then
+		rollback "$state"
+		[ "$is_loop" = 1 ] && umount -d -- "$state/src" 2>/dev/null
+		rm -rf -- "$state"
+		return "$EX_MOUNT"
+	fi
+	compile_schemas "$srcroot"
+	compile_mime "$srcroot"
+
+	rm -f -- "$state/keep.fifo"
+	if ! mkfifo -- "$state/keep.fifo"; then
+		rollback "$state"
+		[ "$is_loop" = 1 ] && umount -d -- "$state/src" 2>/dev/null
+		rm -rf -- "$state"
+		return "$EX_STATE"
+	fi
+	(
+		trap '' HUP
+		exec 9>&-
+		exec 4>>"$state/keeper.lock"
+		flock -x 4
+		exec 3<>"$state/keep.fifo"
+		exec >/dev/null 2>&1
+		read -r _ <&3
+	) &
+	keeper=$!
+	printf '%s\n' "$keeper" >"$state/keeper.pid" || return "$EX_STATE"
+	start=$(proc_starttime "$keeper") || start=
+	inode=$(ns_inode "$keeper") || inode=
+	if [ -z "$start" ] || [ -z "$inode" ]; then
+		kill "$keeper" 2>/dev/null || true
+		rollback "$state"
+		[ "$is_loop" = 1 ] && umount -d -- "$state/src" 2>/dev/null
+		rm -rf -- "$state"
+		err "cannot anchor namespace keeper"
+		return "$EX_STATE"
+	fi
+	if ! printf '%s\t%s\t%s\t%s\t%s\n' \
+		"$name" "$source" "$keeper" "$start" "$inode" >>"$REGISTRY"; then
+		kill "$keeper" 2>/dev/null || true
+		rollback "$state"
+		[ "$is_loop" = 1 ] && umount -d -- "$state/src" 2>/dev/null
+		rm -rf -- "$state"
+		err "cannot write registry"
+		return "$EX_STATE"
+	fi
+	log "applied: $name ($BIND_COUNT mounts)"
+	return 0
+}
+
+# Publish every path the module carries under root/ and usr/local/ in the
+# host namespace.  Missing targets are overlaid whole; existing directories
+# are recursed into, so a broad host directory such as ~/.config is not
+# replaced by a single module overlay.  Every mount is journaled and removed
+# again by drop.
+publish_dir() {
+	local src="$1" target="$2" ref created=- index upper work
+	local mode owner group
+	if [ -e "$target" ] || [ -L "$target" ]; then
+		if [ -L "$target" ] || [ ! -d "$target" ]; then
+			warn "publish: path type conflict: $target"
+			return 0
+		fi
+		ref=$target
+	else
+		mkdir -p -- "$target" || return 1
+		created='dir'
+		ref=$src
+	fi
+	index=$((HOST_INDEX + 1))
+	HOST_INDEX=$index
+	upper=$HOST_STATE/host/$index/upper
+	work=$HOST_STATE/host/$index/work
+	printf '%s\t%s\t%s\t%s\n' \
+		"$target" overlay "$created" "$index" >>"$HOST_JOURNAL" || {
+		if [ "$created" = dir ]; then
+			rmdir -- "$target" 2>/dev/null || true
+		fi
+		return 1
+	}
+	if ! mkdir -p -- "$upper" "$work"; then
+		unpublish_host_paths "$HOST_STATE" || true
+		return 1
+	fi
+	if ! mode=$(stat -c %a -- "$ref") ||
+		! owner=$(stat -c %u -- "$ref") ||
+		! group=$(stat -c %g -- "$ref") ||
+		! chown "$owner:$group" -- "$upper" ||
+		! chmod "$mode" -- "$upper"; then
+		unpublish_host_paths "$HOST_STATE" || true
+		return 1
+	fi
+	if ! mount -t overlay overlay \
+		-o "lowerdir=$src:$target,upperdir=$upper,workdir=$work" "$target"; then
+		err "publish: failed to overlay: $target"
+		unpublish_host_paths "$HOST_STATE" || true
+		return 1
+	fi
+	if ! mount --make-private -- "$target"; then
+		err "publish: cannot make private: $target"
+		unpublish_host_paths "$HOST_STATE" || true
+		return 1
+	fi
+	log "published: $target"
+	return 0
+}
+
+publish_file() {
+	local src="$1" target="$2" created=-
+	if [ -e "$target" ] || [ -L "$target" ]; then
+		if [ -L "$target" ] || [ ! -f "$target" ]; then
+			warn "publish: path type conflict: $target"
+			return 0
+		fi
+		if mountpoint -q -- "$target"; then
+			warn "publish: target already mounted, skipping: $target"
+			return 0
+		fi
+	else
+		mkdir -p -- "${target%/*}" || return 1
+		: >"$target" || return 1
+		created='file'
+	fi
+	printf '%s\t%s\t%s\t%s\n' \
+		"$target" bind "$created" 0 >>"$HOST_JOURNAL" || {
+		if [ "$created" = file ]; then
+			rm -f -- "$target" 2>/dev/null || true
+		fi
+		return 1
+	}
+	if ! mount --bind "$src" "$target"; then
+		err "publish: failed to bind: $target"
+		unpublish_host_paths "$HOST_STATE" || true
+		return 1
+	fi
+	if ! mount --make-private -- "$target"; then
+		err "publish: cannot make private: $target"
+		unpublish_host_paths "$HOST_STATE" || true
+		return 1
+	fi
+	log "published: $target"
+	return 0
+}
+
+# Recursive worker.  A missing target gets one overlay for the whole subtree;
+# an existing directory is merged by descending into the module's children.
+# When every host entry is also provided by the module, one overlay replaces
+# the directory instead of binding each child separately.
+publish_tree() {
+	local src="$1" target="$2" entry base resolved covered=1
+	[ -e "$src" ] || [ -L "$src" ] || return 0
+	if [ -L "$src" ]; then
+		resolved=$(realpath -e -- "$src" 2>/dev/null) || {
+			warn "publish: dangling symlink: $src"
+			return 0
+		}
+		case $resolved in
+		"$HOST_SRC"/*) src=$resolved ;;
+		*)
+			warn "publish: symlink escapes module: $src"
+			return 0
+			;;
+		esac
+	fi
+	if [ -d "$src" ]; then
+		if [ -d "$target" ] && mountpoint -q -- "$target"; then
+			# Already published (legacy whole-dir overlay or another
+			# module's mount).  Never mount on top of it.
+			warn "publish: target already mounted, skipping: $target"
+			return 0
+		fi
+		if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+			publish_dir "$src" "$target"
+			return $?
+		fi
+		if [ -L "$target" ] || [ ! -d "$target" ]; then
+			warn "publish: path type conflict: $target"
+			return 0
+		fi
+		# ~/.local/bin is a shared container: several modules contribute
+		# their own children, so never overlay the whole directory.
+		if [ "$target" = "$ROOT/root/.local/bin" ]; then
+			covered=0
+		fi
+		for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
+			[ -e "$entry" ] || [ -L "$entry" ] || continue
+			base=${entry##*/}
+			case $base in
+			. | ..) continue ;;
+			esac
+			if [ ! -e "$src/$base" ] && [ ! -L "$src/$base" ]; then
+				covered=0
+				break
+			fi
+		done
+		if [ "$covered" = 1 ]; then
+			publish_dir "$src" "$target"
+			return $?
+		fi
+		for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+			[ -e "$entry" ] || [ -L "$entry" ] || continue
+			base=${entry##*/}
+			case $base in
+			. | ..) continue ;;
+			esac
+			publish_tree "$entry" "$target/$base" || return 1
+		done
+		return 0
+	fi
+	if [ -f "$src" ]; then
+		if [ -f "$target" ] && [ ! -L "$target" ] &&
+			cmp -s -- "$src" "$target"; then
+			return 0
+		fi
+		publish_file "$src" "$target"
+		return $?
+	fi
+	warn "publish: unsupported object: $src"
+	return 0
+}
+
+publish_host_paths() {
+	local name="$1" source="$2" state="$3" is_loop hostsrc count
+	HOST_STATE=$state
+	HOST_JOURNAL=$state/host.mounts
+	HOST_INDEX=0
+	HOST_SRC=
+	: >"$HOST_JOURNAL" || return 1
+	is_loop=$(cat "$state/is_loop" 2>/dev/null) || is_loop=0
+	if [ "$is_loop" = 1 ]; then
+		hostsrc=$state/hostsrc
+		mkdir -p -- "$hostsrc" || return 1
+		if ! mount -o loop,ro -- "$source" "$hostsrc"; then
+			err "publish: cannot mount module: $source"
+			rmdir -- "$hostsrc" 2>/dev/null || true
+			rm -f -- "$HOST_JOURNAL"
+			return 1
+		fi
+	else
+		hostsrc=$source
+	fi
+	HOST_SRC=$hostsrc
+	if ! publish_tree "$hostsrc/root" "$ROOT/root"; then
+		unpublish_host_paths "$state" || true
+		return 1
+	fi
+	if ! publish_tree "$hostsrc/usr/local" "$ROOT/usr/local"; then
+		unpublish_host_paths "$state" || true
+		return 1
+	fi
+	count=$(awk 'NF { n++ } END { print n + 0 }' "$HOST_JOURNAL")
+	if [ "$count" -eq 0 ]; then
+		if [ "$is_loop" = 1 ] && mountpoint -q -- "$hostsrc"; then
+			umount -- "$hostsrc" 2>/dev/null || true
+		fi
+		if [ "$is_loop" = 1 ]; then
+			rmdir -- "$hostsrc" 2>/dev/null || true
+		fi
+		rm -f -- "$HOST_JOURNAL"
+		rmdir -- "$state/host" 2>/dev/null || true
+		return 0
+	fi
+	log "published host paths: $name ($count mounts)"
+	return 0
+}
+
+# Remove every host mount in reverse journal order.  A busy target keeps the
+# journal and returns EX_BUSY so the same drop can be retried.
+unpublish_host_paths() {
+	local state="$1" target kind created index
+	if [ -f "$state/host.mounts" ]; then
+		awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' \
+			"$state/host.mounts" >"$state/host.todo"
+		while IFS=$TAB read -r target kind created index; do
+			[ -n "$target" ] || continue
+			if mountpoint -q -- "$target"; then
+				if ! umount -- "$target"; then
+					err "publish: cannot unmount (busy): $target"
+					return "$EX_BUSY"
+				fi
+			fi
+			if [ "$created" = dir ]; then
+				rmdir -- "$target" 2>/dev/null || true
+			elif [ "$created" = file ]; then
+				rm -f -- "$target" 2>/dev/null || true
+			fi
+			if [ "$kind" = overlay ] && [ -n "$index" ]; then
+				rm -rf -- "$state/host/$index"
+			fi
+		done <"$state/host.todo"
+		rm -f -- "$state/host.todo" "$state/host.mounts"
+	fi
+	if mountpoint -q -- "$state/hostsrc"; then
+		if ! umount -- "$state/hostsrc"; then
+			err "publish: cannot unmount module: $state/hostsrc"
+			return "$EX_BUSY"
+		fi
+	fi
+	rmdir -- "$state/hostsrc" 2>/dev/null || true
+	rm -rf -- "$state/host"
+	rm -f -- "$state/host.info"
+	return 0
+}
+
+cmd_apply() {
+	local source_arg name source existing state rc
+	[ "$#" -ge 1 ] || die "$EX_USAGE" "no source given (see '$PROG help')"
+	source_arg=$1
+	shift
+	name=${1:-}
+	[ "$#" -eq 0 ] || shift
+	[ "$#" -eq 0 ] || die "$EX_USAGE" "unexpected arguments: $*"
+
+	ensure_layout
+	need unshare
+	acquire_global exclusive
+
+	source=$(realpath -e -- "$source_arg") ||
+		die "$EX_PRECOND" "source not found: $source_arg"
+	case $source in
+	*[:,]*)
+		die "$EX_PRECOND" "source path contains ':' or ',' (unsupported by overlayfs): $source"
+		;;
+	esac
+	[ -n "$name" ] || name=$(default_name "$source")
+	validate_name "$name"
+
+	state=$RUN/$name
+	existing=$(registry_source "$name")
+	if [ -n "$existing" ]; then
+		if [ "$existing" = "$source" ]; then
+			log "already applied: $name"
+			if [ ! -f "$state/host.mounts" ]; then
+				publish_host_paths "$name" "$source" "$state" ||
+					warn "cannot publish host paths: $name"
+			fi
+			exit 0
+		fi
+		die "$EX_PRECOND" "name collision: $name already applied from $existing"
+	fi
+
+	if [ -e "$state" ]; then
+		warn "cleaning stale state dir: $state"
+		unpublish_host_paths "$state" || exit "$EX_BUSY"
+		cleanup_placeholders "$state"
+		rm -rf -- "$state" || die "$EX_STATE" "cannot remove stale state: $state"
+	fi
+	mkdir -p -- "$state" || die "$EX_STATE" "cannot create state dir: $state"
+
+	unshare --mount --propagation private \
+		"$SELF" __apply "$name" "$source" "$state"
+	rc=$?
+	[ "$rc" -eq 0 ] || exit "$rc"
+	publish_host_paths "$name" "$source" "$state" ||
+		warn "cannot publish host paths: $name"
+	return 0
+}
+
+drop_one() {
+	local name="$1" line keeper start inode state pid busy
+	line=$(registry_line "$name")
+	if [ -z "$line" ]; then
+		err "not applied: $name"
+		return "$EX_PRECOND"
+	fi
+	keeper=$(printf '%s\n' "$line" | cut -f3)
+	start=$(printf '%s\n' "$line" | cut -f4)
+	inode=$(printf '%s\n' "$line" | cut -f5)
+	state=$RUN/$name
+
+	pid=$(find_ns_pid "$keeper" "$start" "$inode")
+	if [ -z "$pid" ]; then
+		warn "namespace already gone: $name"
+		unpublish_host_paths "$state" || return "$EX_BUSY"
+		cleanup_placeholders "$state"
+		registry_remove "$name"
+		rm -rf -- "$state"
+		return 0
+	fi
+
+	# The app lock is held shared by every process started via "enter".
+	# Failing to take it exclusively means a real application is still running.
+	if ! acquire_app_exclusive_nowait "$state/app.lock"; then
+		err "projection in use: $name"
+		return "$EX_BUSY"
+	fi
+	if ! unpublish_host_paths "$state"; then
+		exec 8>&-
+		return "$EX_BUSY"
+	fi
+	# No application holds the lock: any other namespace member is an orphan
+	# helper (dbus-launch, atrild, ...).  Terminate it so the namespace can die.
+	for busy in $(ns_members "$inode"); do
+		[ "$busy" = "$keeper" ] && continue
+		kill -TERM "$busy" 2>/dev/null || true
+	done
+	for busy in $(ns_members "$inode"); do
+		[ "$busy" = "$keeper" ] && continue
+		kill -KILL "$busy" 2>/dev/null || true
+	done
+
+	# Stop the keeper and let the kernel tear the namespace (and every
+	# overlay) down at once.  This is not a lazy unmount; the mounts
+	# disappear with the namespace.
+	if [ "$pid" = "$keeper" ]; then
+		kill -TERM "$keeper" 2>/dev/null || true
+		if ! flock -w "$LOCKWAIT" "$state/keeper.lock" true; then
+			err "cannot stop keeper: $name"
+			exec 8>&-
+			return "$EX_BUSY"
+		fi
+	fi
+
+	for busy in $(ns_members "$inode"); do
+		[ "$busy" = "$keeper" ] && continue
+		err "cannot stop namespace member: $name (pid $busy)"
+		exec 8>&-
+		return "$EX_BUSY"
+	done
+
+	cleanup_placeholders "$state"
+	registry_remove "$name"
+	rm -rf -- "$state"
+	exec 8>&-
+	log "dropped: $name"
+	return 0
+}
+
+cmd_drop() {
+	local name names rc=0
+	ensure_layout
+	acquire_global exclusive
+
+	if [ "$#" -eq 0 ] || [ "$1" = --all ]; then
+		names=$(registry_names_reverse)
+		if [ -z "$names" ]; then
+			log "nothing to drop"
+			return 0
+		fi
+		for name in $names; do
+			drop_one "$name" || {
+				rc=$?
+				break
+			}
+		done
+	else
+		for name in "$@"; do
+			drop_one "$name" || {
+				rc=$?
+				break
+			}
+		done
+	fi
+	[ "$rc" -eq 0 ] || exit "$rc"
+	return 0
+}
+
+cmd_enter() {
+	local name line keeper start inode pid state cwd envs
+	[ "$#" -ge 1 ] || die "$EX_USAGE" "no projection name given"
+	name=$1
+	shift
+	[ "${1:-}" = -- ] && shift
+	[ "$#" -ge 1 ] || die "$EX_USAGE" "no command given"
+
+	ensure_layout
+	need nsenter
+	acquire_global shared
+	line=$(registry_line "$name")
+	[ -n "$line" ] || die "$EX_PRECOND" "not applied: $name"
+	keeper=$(printf '%s\n' "$line" | cut -f3)
+	start=$(printf '%s\n' "$line" | cut -f4)
+	inode=$(printf '%s\n' "$line" | cut -f5)
+	pid=$(find_ns_pid "$keeper" "$start" "$inode") ||
+		die "$EX_PRECOND" "namespace not found: $name"
+	state=$RUN/$name
+	acquire_app_shared "$state/app.lock"
+	exec 9>&-
+	# The module manifest is projected at the namespace root.  Apply its env
+	# records before the actual command, so wrappers and ".desktop" launchers
+	# do not have to duplicate runtime paths.
+	envs=$(bridge_env_assignments "/proc/$pid/root")
+	if [ -n "$envs" ]; then
+		# Values are validated without whitespace by bridge_validate().
+		# shellcheck disable=SC2086
+		set -- env $envs "$@"
+	fi
+	# nsenter would otherwise chdir to /, breaking relative paths in the
+	# launched command.  Resolve the current directory inside the target
+	# mount namespace when it is reachable there.
+	cwd=$(pwd -P 2>/dev/null) || cwd=/
+	if [ -n "$cwd" ] && [ -d "/proc/$pid/root$cwd" ]; then
+		exec nsenter --mount="/proc/$pid/ns/mnt" --wdns="$cwd" -- "$@"
+	fi
+	exec nsenter --mount="/proc/$pid/ns/mnt" -- "$@"
+}
+
+cmd_status() {
+	local name source keeper start inode state count pid alive
+	printf '%s status\n' "$PROG"
+	printf '  run dir: %s\n' "$RUN"
+	if [ -f "$LOCKFILE" ] && command -v flock >/dev/null 2>&1; then
+		if flock -s -n "$LOCKFILE" true 2>/dev/null; then
+			printf '  lock:    %s (free)\n' "$LOCKFILE"
+		else
+			printf '  lock:    %s (busy)\n' "$LOCKFILE"
+		fi
+	fi
+	printf 'projections:\n'
+	if [ -s "$REGISTRY" ]; then
+		while IFS=$TAB read -r name source keeper start inode; do
+			[ -n "$name" ] || continue
+			state=$RUN/$name
+			count=0
+			[ -f "$state/mounts.list" ] &&
+				count=$(awk 'NF' "$state/mounts.list" | wc -l)
+			alive=no
+			pid=$(find_ns_pid "$keeper" "$start" "$inode") && alive=yes
+			printf '  %-20s %-8s mounts=%-4s %s\n' \
+				"$name" "$alive" "$count" "$source"
+		done <"$REGISTRY"
+	else
+		printf '  (none)\n'
+	fi
+	return 0
+}
+
+cmd_list() {
+	[ -s "$REGISTRY" ] || return 0
+	awk -F"$TAB" 'NF { print $1 }' "$REGISTRY"
+}
+
+cmd_path() {
+	local name="$1" line source state keeper start inode pid path
+	[ "$#" -ge 1 ] || die "$EX_USAGE" "no projection name given"
+	ensure_layout
+	line=$(registry_line "$name")
+	[ -n "$line" ] || die "$EX_PRECOND" "not applied: $name"
+	source=$(printf '%s\n' "$line" | cut -f2)
+	state=$RUN/$name
+	if [ "$(cat "$state/is_loop" 2>/dev/null)" != 1 ]; then
+		printf '%s\n' "$source"
+		return 0
+	fi
+	path=$state/src
+	keeper=$(printf '%s\n' "$line" | cut -f3)
+	start=$(printf '%s\n' "$line" | cut -f4)
+	inode=$(printf '%s\n' "$line" | cut -f5)
+	pid=$(find_ns_pid "$keeper" "$start" "$inode") || pid=
+	# The loop mount exists only inside the projection namespace.  From the
+	# host the same tree is reachable through the keeper's root, so "path"
+	# stays usable outside "enter" without mounting anything globally.
+	if [ -n "$pid" ] && [ "$(ns_inode $$)" != "$inode" ]; then
+		printf '/proc/%s/root%s\n' "$pid" "$path"
+	else
+		printf '%s\n' "$path"
+	fi
+}
+
+# Write one launcher into $outdir.  The launcher enters the projection and
+# execs the module's real command, so the caller only types the command name.
+expose_one() {
+	local outdir="$1" module="$2" cmd="$3" real="$4"
+	local file tmp existing bin
+	case $cmd in
+	'' | .* | -* | *[!A-Za-z0-9._+-]*)
+		warn "expose: skipping unsafe command name: $cmd"
+		return 0
+		;;
+	esac
+	file=$outdir/$cmd
+	if [ -e "$file" ] || [ -L "$file" ]; then
+		grep -q '^# noafs bridge for module ' "$file" 2>/dev/null || {
+			warn "expose: not overwriting: $file"
+			return 0
+		}
+	else
+		existing=$(command -v "$cmd" 2>/dev/null) || existing=
+		if [ -n "$existing" ]; then
+			warn "expose: not shadowing existing command: $cmd ($existing)"
+			return 0
+		fi
+	fi
+	case $SELF in
+	*[!A-Za-z0-9./_+-]*) bin=noafs ;;
+	*) bin=$SELF ;;
+	esac
+	tmp=$file.tmp.$$
+	{
+		printf '#!/bin/sh\n'
+		printf '# noafs bridge for module %s\n' "$module"
+		printf 'exec %s enter %s -- %s "$@"\n' "$bin" "$module" "$real"
+	} >"$tmp" || {
+		rm -f -- "$tmp"
+		return 1
+	}
+	if ! chmod 0755 -- "$tmp" || ! mv -f -- "$tmp" "$file"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	printf '%s\n' "$cmd"
+}
+
+# Expose executable files directly under NSDIR, plus a directory whose
+# same-named child is executable (e.g. root/.local/bin/me/me).
+expose_bin_dir() {
+	local outdir="$1" module="$2" base="$3" nsdir="$4"
+	local entry cmd real rc=0
+	[ -d "$base$nsdir" ] || return 0
+	for entry in "$base$nsdir"/*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		cmd=${entry##*/}
+		if [ -f "$entry" ] && [ -x "$entry" ]; then
+			real=$nsdir/$cmd
+		elif [ -d "$entry" ] && [ -f "$entry/$cmd" ] && [ -x "$entry/$cmd" ]; then
+			real=$nsdir/$cmd/$cmd
+		elif [ -d "$entry" ] && [ -f "$entry/$cmd.sh" ] && [ -x "$entry/$cmd.sh" ]; then
+			real=$nsdir/$cmd/$cmd.sh
+		else
+			continue
+		fi
+		expose_one "$outdir" "$module" "$cmd" "$real" || rc=1
+	done
+	return "$rc"
+}
+
+cmd_bridge_info() {
+	local name="${1:-}" line state base manifest is_loop=
+	[ -n "$name" ] || die "$EX_USAGE" "no projection name given"
+	[ "$#" -le 1 ] || die "$EX_USAGE" "unexpected arguments: $*"
+	validate_name "$name"
+	ensure_layout
+	line=$(registry_line "$name")
+	[ -n "$line" ] || die "$EX_PRECOND" "not applied: $name"
+	state=$RUN/$name
+	[ -f "$state/is_loop" ] && read -r is_loop <"$state/is_loop"
+	if [ "$is_loop" = 1 ]; then
+		base=$(cmd_path "$name") ||
+			die "$EX_STATE" "cannot resolve module root: $name"
+	else
+		base=$(printf '%s\n' "$line" | cut -f2)
+	fi
+	manifest=$(bridge_manifest_path "$base") ||
+		die "$EX_PRECOND" "no bridge manifest: $name"
+	bridge_validate "$base" "$manifest" ||
+		die "$EX_STATE" "invalid bridge manifest: $name"
+	awk -F"$TAB" 'NF == 3 && $1 !~ /^#/ { print }' "$manifest"
+	return 0
+}
+
+cmd_expose() {
+	local name="${1:-}" outdir="${2:-}" line state base manifest is_loop=
+	local keeper start inode rc=0
+	[ -n "$name" ] || die "$EX_USAGE" "no projection name given"
+	[ "$#" -le 2 ] || die "$EX_USAGE" "unexpected arguments: $*"
+	validate_name "$name"
+	ensure_layout
+	line=$(registry_line "$name")
+	[ -n "$line" ] || die "$EX_PRECOND" "not applied: $name"
+	keeper=$(printf '%s\n' "$line" | cut -f3)
+	start=$(printf '%s\n' "$line" | cut -f4)
+	inode=$(printf '%s\n' "$line" | cut -f5)
+	find_ns_pid "$keeper" "$start" "$inode" >/dev/null ||
+		die "$EX_PRECOND" "namespace not found: $name"
+	state=$RUN/$name
+	[ -f "$state/is_loop" ] && read -r is_loop <"$state/is_loop"
+	if [ "$is_loop" = 1 ]; then
+		base=$(cmd_path "$name") ||
+			die "$EX_STATE" "cannot resolve module root: $name"
+	else
+		base=$(printf '%s\n' "$line" | cut -f2)
+	fi
+	outdir=${outdir:-${HOME:-/root}/.local/bin-noafs}
+	mkdir -p -- "$outdir" || die "$EX_STATE" "cannot create: $outdir"
+	manifest=$(bridge_manifest_path "$base") || manifest=
+	if [ -n "$manifest" ]; then
+		bridge_validate "$base" "$manifest" ||
+			die "$EX_STATE" "invalid bridge manifest: $name"
+		bridge_expose_cli "$outdir" "$name" "$manifest" || rc=1
+		[ "$rc" -eq 0 ] || return "$EX_STATE"
+		return 0
+	fi
+	# Compatibility fallback for modules built before .noafs-bridge existed.
+	expose_bin_dir "$outdir" "$name" "$base" /root/.local/bin || rc=1
+	expose_bin_dir "$outdir" "$name" "$base" /usr/local/bin || rc=1
+	[ "$rc" -eq 0 ] || return "$EX_STATE"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Autoload list
+#
+# One entry per line.  A line may be either a plain SOURCE path (absolute, or
+# a bare module name resolved against MODULE_DIR) or NAME<TAB>SOURCE when the
+# projection name differs from the source basename.  Blank lines and lines
+# starting with '#' are ignored.  The list survives reboots; the actual
+# projections do not.  A desktop autostart entry invokes "noafs --autoload".
+# ---------------------------------------------------------------------------
+
+autoload_strip() {
+	printf '%s' "$1" | sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+autoload_sanitize_name() {
+	printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_'
+}
+
+autoload_normalize_source() {
+	local src="$1" candidate
+	[ -n "$src" ] || return 1
+	if [ -e "$src" ] || [ -L "$src" ]; then
+		realpath -e -- "$src" 2>/dev/null && return 0
+	fi
+	case $src in
+	*/*) return 1 ;;
+	esac
+	for candidate in "$MODULE_DIR/$src" "$MODULE_DIR/$src.sb" \
+		"$MODULE_DIR/$src.squashfs"; do
+		if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+			realpath -e -- "$candidate" 2>/dev/null && return 0
+		fi
+	done
+	return 1
+}
+
+# Print normalised NAME<TAB>SOURCE entries.  Missing sources are reported and
+# skipped so one stale line cannot stop the whole autoload run.
+autoload_entries() {
+	local line name src resolved
+	[ -f "$AUTOLOAD" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=$(autoload_strip "$line")
+		case $line in
+		'' | '#'*) continue ;;
+		esac
+		case $line in
+		*"$TAB"*)
+			name=${line%%"$TAB"*}
+			src=${line#*"$TAB"}
+			;;
+		*)
+			name=
+			src=$line
+			;;
+		esac
+		name=$(autoload_strip "$name")
+		src=$(autoload_strip "$src")
+		[ -n "$src" ] || continue
+		resolved=$(autoload_normalize_source "$src") || {
+			warn "autoload: source not found: $src"
+			continue
+		}
+		[ -n "$name" ] || name=$(default_name "$resolved")
+		name=$(autoload_sanitize_name "$name")
+		[ -n "$name" ] || continue
+		printf '%s\t%s\n' "$name" "$resolved"
+	done <"$AUTOLOAD"
+}
+
+# Rewrite the list without entries matching NAME or SOURCE.  Sets
+# AUTOLOAD_REMOVED to 1 when at least one line was dropped.
+autoload_prune() {
+	local drop_name="$1" drop_source="$2" line name src resolved tmp
+	local removed=0
+	[ -f "$AUTOLOAD" ] || {
+		AUTOLOAD_REMOVED=0
+		return 0
+	}
+	tmp=$AUTOLOAD.tmp.$$
+	: >"$tmp" || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $(autoload_strip "$line") in
+		'' | '#'*)
+			printf '%s\n' "$line" >>"$tmp"
+			continue
+			;;
+		esac
+		case $line in
+		*"$TAB"*)
+			name=${line%%"$TAB"*}
+			src=${line#*"$TAB"}
+			;;
+		*)
+			name=
+			src=$line
+			;;
+		esac
+		name=$(autoload_sanitize_name "$(autoload_strip "$name")")
+		src=$(autoload_strip "$src")
+		resolved=$(autoload_normalize_source "$src" 2>/dev/null) || resolved=
+		if { [ -n "$drop_name" ] && [ "$name" = "$drop_name" ]; } ||
+			{ [ -n "$drop_source" ] && [ "$resolved" = "$drop_source" ]; }; then
+			removed=1
+			continue
+		fi
+		printf '%s\n' "$line" >>"$tmp"
+	done <"$AUTOLOAD"
+	if ! mv -f -- "$tmp" "$AUTOLOAD"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	AUTOLOAD_REMOVED=$removed
+	return 0
+}
+
+cmd_autoload_list() {
+	autoload_entries
+}
+
+cmd_autoload_add() {
+	local source_arg="${1:-}" name="${2:-}" source entries
+	local already=
+	[ "$#" -ge 1 ] || die "$EX_USAGE" "autoload-add: no source given"
+	[ "$#" -le 2 ] || die "$EX_USAGE" "autoload-add: too many arguments"
+	source=$(autoload_normalize_source "$source_arg") ||
+		die "$EX_PRECOND" "source not found: $source_arg"
+	case $source in
+	*[:,]*)
+		die "$EX_PRECOND" "source path contains ':' or ',' (unsupported by overlayfs): $source"
+		;;
+	esac
+	[ -n "$name" ] || name=$(default_name "$source_arg")
+	name=$(autoload_sanitize_name "$name")
+	validate_name "$name"
+
+	entries=$(autoload_entries) || entries=
+	already=
+	if [ -n "$entries" ]; then
+		already=$(printf '%s\n' "$entries" |
+			awk -F"$TAB" -v n="$name" -v s="$source" \
+				'$1 == n && $2 == s { print 1; exit }')
+	fi
+	if [ -n "$already" ]; then
+		log "already in autoload: $name"
+		return 0
+	fi
+
+	mkdir -p -- "${AUTOLOAD%/*}" ||
+		die "$EX_STATE" "cannot create autoload directory: ${AUTOLOAD%/*}"
+	autoload_prune "$name" "$source" ||
+		die "$EX_STATE" "cannot update autoload list: $AUTOLOAD"
+	if ! printf '%s\t%s\n' "$name" "$source" >>"$AUTOLOAD"; then
+		die "$EX_STATE" "cannot write autoload list: $AUTOLOAD"
+	fi
+	[ "${AUTOLOAD_REMOVED:-0}" = 1 ] &&
+		log "replaced previous autoload entry: $name"
+	log "added to autoload: $name ($source)"
+	return 0
+}
+
+cmd_autoload_remove() {
+	local target="${1:-}" target_source=
+	[ "$#" -ge 1 ] || die "$EX_USAGE" "autoload-remove: no NAME or SOURCE given"
+	[ "$#" -le 1 ] || die "$EX_USAGE" "autoload-remove: too many arguments"
+	target_source=$(autoload_normalize_source "$target" 2>/dev/null) ||
+		target_source=
+	autoload_prune "$target" "$target_source" ||
+		die "$EX_STATE" "cannot update autoload list: $AUTOLOAD"
+	if [ "${AUTOLOAD_REMOVED:-0}" = 1 ]; then
+		log "removed from autoload: $target"
+	else
+		warn "not in autoload: $target"
+	fi
+	return 0
+}
+
+# Apply everything in the autoload list.  Already applied projections with the
+# same source are left alone; a name collision is reported and skipped.
+cmd_autoload() {
+	local tmp name source existing failed=0
+	ensure_layout
+	if [ ! -f "$AUTOLOAD" ]; then
+		log "autoload list not found: $AUTOLOAD"
+		return 0
+	fi
+	tmp=$RUN/autoload.todo.$$
+	autoload_entries >"$tmp" || {
+		rm -f -- "$tmp"
+		return "$EX_STATE"
+	}
+	if [ ! -s "$tmp" ]; then
+		log "autoload list is empty: $AUTOLOAD"
+		rm -f -- "$tmp"
+		return 0
+	fi
+	while IFS="$TAB" read -r name source; do
+		[ -n "$name" ] || continue
+		existing=$(registry_source "$name")
+		if [ -n "$existing" ]; then
+			if [ "$existing" = "$source" ]; then
+				log "already applied: $name"
+			else
+				err "autoload: name collision: $name already applied from $existing"
+				failed=1
+			fi
+			continue
+		fi
+		if "$SELF" apply "$source" "$name"; then
+			log "autoloaded: $name"
+		else
+			err "autoload: cannot apply $name from $source"
+			failed=1
+		fi
+	done <"$tmp"
+	rm -f -- "$tmp"
+	[ "$failed" -eq 0 ] || return "$EX_MOUNT"
+	return 0
+}
+
+main() {
+	local subcommand="${1:-}"
+	case $subcommand in
+	'' | help | -h | --help)
+		usage
+		exit 0
+		;;
+	status)
+		cmd_status
+		;;
+	list)
+		cmd_list
+		;;
+	path)
+		shift
+		cmd_path "$@"
+		;;
+	expose)
+		require_root "$@"
+		shift
+		cmd_expose "$@"
+		;;
+	bridges | bridge-info)
+		shift
+		cmd_bridge_info "$@"
+		;;
+	autoload | --autoload)
+		require_root "$@"
+		shift
+		cmd_autoload "$@"
+		;;
+	autoload-add)
+		require_root "$@"
+		shift
+		cmd_autoload_add "$@"
+		;;
+	autoload-remove | autoload-del)
+		require_root "$@"
+		shift
+		cmd_autoload_remove "$@"
+		;;
+	autoload-list)
+		cmd_autoload_list
+		;;
+	__apply)
+		shift
+		__apply "$@"
+		;;
+	apply | add)
+		require_root "$@"
+		shift
+		cmd_apply "$@"
+		;;
+	drop | unplug)
+		require_root "$@"
+		shift
+		cmd_drop "$@"
+		;;
+	enter | run)
+		require_root "$@"
+		shift
+		cmd_enter "$@"
+		;;
+	-*)
+		die "$EX_USAGE" "unknown option: $subcommand"
+		;;
+	*)
+		require_root "$@"
+		cmd_apply "$@"
+		;;
+	esac
+}
+
+main "$@"

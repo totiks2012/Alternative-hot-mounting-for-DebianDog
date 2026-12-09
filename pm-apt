@@ -1,0 +1,668 @@
+#!/bin/sh
+# shellcheck disable=SC3043
+# pm-apt — build a small squashfs/sb module from Debian packages.
+#
+# Backend for pm-tui's "create module from apt" item.  It follows the compact
+# owapt2sb approach: resolve dependencies, download only packages that are not
+# already installed, unpack the .deb files with dpkg-deb -x (no apt install,
+# no maintainer scripts, no dpkg database in the module), strip docs/locales/
+# fonts/man, then pack with mksquashfs.  Output always goes to
+# $PMPLUG_MODULE_DIR (default ~/modules); there is no GUI.
+
+set -u
+umask 022
+
+PROG=pm-apt
+SELF=$(realpath -e -- "$0") || SELF=$0
+LOCKFILE=/run/lock/pm-apt.lock
+TAB=$(printf '\t')
+
+EX_USAGE=1
+EX_PRECOND=2
+EX_DOWNLOAD=3
+EX_BUILD=4
+
+OUTDIR=${PMPLUG_MODULE_DIR:-${HOME:-/root}/modules}
+NAME=
+COMP=xz
+KEEP_WORK=${PM_APT_KEEP_WORK:-0}
+WORK_PARENT=${PM_APT_WORKDIR:-}
+UPDATE=0
+STRIP=1
+BRIDGE=1
+
+WORK=
+SQFS=
+MODFILE=
+BUILD_OK=0
+
+usage() {
+	cat <<EOF
+Usage: $PROG [OPTION]... PACKAGE...
+
+Download Debian packages, unpack them into a staging tree and pack a module
+in $OUTDIR.  Dependencies already installed on the live system are skipped.
+
+Options:
+  --name NAME    module name (default: package names); .sb or .squashfs
+                 suffix is kept, otherwise .squashfs is added
+  --comp TYPE    compression: xz (default), gzip, lz4
+  --out DIR      output directory (default: \$PMPLUG_MODULE_DIR or ~/modules)
+  --update       run apt-get update first
+  --keep-extra   keep usr/share/{fonts,locale,doc,man}
+  --keep-work    keep the staging directory after a successful build
+  --no-bridge    do not generate .noafs-bridge in the module tree
+  -h, --help     this help
+
+Environment:
+  PMPLUG_MODULE_DIR  output directory
+  PM_APT_WORKDIR     parent for the staging directory (default: changes/apt2mod)
+  PM_APT_KEEP_WORK   set to 1 to keep the staging directory
+EOF
+}
+
+log() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+err() { printf '%s: error: %s\n' "$PROG" "$*" >&2; }
+die() { local code="$1"; shift; err "$*"; exit "$code"; }
+
+require_root() {
+	[ "$(id -u)" -eq 0 ] && return 0
+	if command -v pkexec >/dev/null 2>&1; then
+		exec pkexec "$SELF" "$@"
+	fi
+	if command -v sudo >/dev/null 2>&1; then
+		exec sudo "$SELF" "$@"
+	fi
+	die "$EX_PRECOND" "root privileges required"
+}
+
+need() {
+	command -v "$1" >/dev/null 2>&1 || die "$EX_PRECOND" "required command not found: $1"
+}
+
+cleanup() {
+	local rc=$?
+	trap - EXIT INT TERM HUP
+	if [ "$BUILD_OK" = 1 ]; then
+		if [ "$KEEP_WORK" != 1 ]; then
+			rm -rf -- "$WORK"
+		fi
+	else
+		[ -n "$SQFS" ] && rm -f -- "$SQFS"
+		if [ "$KEEP_WORK" != 1 ] && [ -n "$WORK" ]; then
+			rm -rf -- "$WORK"
+		fi
+	fi
+	if [ "$KEEP_WORK" != 1 ] && [ -n "$WORK_PARENT" ]; then
+		rmdir -- "$WORK_PARENT" 2>/dev/null
+	fi
+	exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+module_name() {
+	local name
+	if [ -n "$NAME" ]; then
+		name=$(printf '%s' "$NAME" | LC_ALL=C tr -c 'A-Za-z0-9._+-' '_')
+	else
+		name=$(printf '%s_' "$@" | LC_ALL=C tr ' =' '__' | LC_ALL=C tr -c 'A-Za-z0-9._+-' '_')
+		name=${name%_}
+	fi
+	case $name in
+	'' | . | .. | .* | */*)
+		die "$EX_USAGE" "unsafe module name: '$name'"
+		;;
+	esac
+	printf '%s\n' "$name"
+}
+
+# Dependencies of PACKAGE, without the alternatives already satisfied by the
+# live system.  Virtual packages (<name>) and :arch qualifiers are normalised.
+dependency_names() {
+	local spec package
+	for spec in "$@"; do
+		package=${spec%%=*}
+		apt-cache depends --recurse --no-recommends --no-suggests \
+			--no-conflicts --no-breaks --no-replaces --no-enhances \
+			"$package" 2>/dev/null
+	done | awk -F': ' '/: / { print $2 }' |
+		sed 's/<[^>]*>//g; s/:.*//' | LC_ALL=C sort -u
+}
+
+installed_names() {
+	dpkg-query -W -f='${Package}\t${Status}\n' 2>/dev/null |
+		awk -F'\t' '$2 == "install ok installed" { print $1 }' |
+		LC_ALL=C sort -u
+}
+
+download_packages() {
+	local debdir="$1" need_file="$2"
+	shift 2
+	mkdir -p -- "$debdir" || die "$EX_PRECOND" "cannot create .deb directory: $debdir"
+	log "downloading: $*"
+	if ! (cd "$debdir" && apt-get download "$@"); then
+		die "$EX_DOWNLOAD" "apt-get download failed for: $*"
+	fi
+	[ -s "$need_file" ] || return 0
+	log "downloading dependencies: $(tr '\n' ' ' <"$need_file")"
+	if ! (cd "$debdir" && xargs -r -n 40 apt-get download <"$need_file"); then
+		warn "some dependency downloads failed; module may be incomplete"
+	fi
+}
+
+unpack_debs() {
+	local work="$1" debdir="$2" deb count=0
+	for deb in "$debdir"/*.deb; do
+		[ -f "$deb" ] || continue
+		count=$((count + 1))
+		if ! dpkg-deb -x "$deb" "$work"; then
+			die "$EX_DOWNLOAD" "cannot unpack: ${deb##*/}"
+		fi
+	done
+	[ "$count" -gt 0 ] || die "$EX_DOWNLOAD" "no .deb files were downloaded"
+	rm -rf -- "$debdir" || die "$EX_BUILD" "cannot remove .deb directory: $debdir"
+}
+
+strip_extra() {
+	local work="$1"
+	rm -rf -- "${work:?}/usr/share/fonts" "${work:?}/usr/share/locale" \
+		"${work:?}/usr/share/doc" "${work:?}/usr/share/man"
+}
+
+# Maintainer scripts are not run (dpkg-deb -x only unpacks the data), so
+# update-alternatives symlinks are missing.  Java is the common case: the
+# package ships /usr/lib/jvm/.../bin/java, but /usr/bin/java is created by
+# the openjdk postinst.  Launchers such as tuxguitar.sh use "which java",
+# so materialise the default alternative in the staging tree.
+fix_java_alternative() {
+	local work="$1" jvm rel
+	if [ -e "$work/usr/bin/java" ]; then
+		return 0
+	fi
+	if [ -L "$work/usr/bin/java" ]; then
+		rm -f -- "$work/usr/bin/java" || return 1
+	fi
+	if [ -x "$work/usr/lib/jvm/default-java/bin/java" ]; then
+		mkdir -p -- "$work/usr/bin" || return 1
+		ln -s -- /usr/lib/jvm/default-java/bin/java "$work/usr/bin/java" || return 1
+		log "added alternative: /usr/bin/java -> /usr/lib/jvm/default-java/bin/java"
+		return 0
+	fi
+	for jvm in "$work"/usr/lib/jvm/*/bin/java; do
+		[ -x "$jvm" ] || continue
+		rel=${jvm#"$work"}
+		mkdir -p -- "$work/usr/bin" || return 1
+		ln -s -- "$rel" "$work/usr/bin/java" || return 1
+		log "added alternative: /usr/bin/java -> $rel"
+		return 0
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Bridge manifest (.noafs-bridge)
+#
+# A flat, normalised TSV file in the module root.  It records the module's
+# entry points and runtime environment as paths that exist *inside* the
+# mounted module namespace:
+#
+#   cli<TAB>NAME<TAB>/absolute/path
+#   desktop<TAB>FILE.desktop<TAB>/absolute/path
+#   env<TAB>VAR<TAB>/absolute/path
+#
+# Consumers (noafs expose/enter, pm-tui) read this instead of guessing the
+# module layout.  Only paths inside $WORK are written; host paths such as
+# $WORK, /tmp/... or /mnt/live/... are never allowed.
+# ---------------------------------------------------------------------------
+
+# Value of KEY in the [Desktop Entry] group.
+bridge_desktop_value() {
+	awk -v key="$2" '
+		{ sub(/\r$/, "") }
+		/^\[/ { in_desktop = ($0 == "[Desktop Entry]"); next }
+		in_desktop && index($0, key "=") == 1 {
+			print substr($0, length(key) + 2)
+			exit
+		}
+	' "$1"
+}
+
+# Tokenise an Exec line using the .desktop quoting rules and drop field codes.
+bridge_exec_tokens() {
+	printf '%s\n' "$1" | awk '
+		BEGIN { sq = sprintf("%c", 39) }
+		{
+			text = $0
+			token = ""
+			quote = ""
+			for (i = 1; i <= length(text); i++) {
+				char = substr(text, i, 1)
+				if (quote == "\"") {
+					if (char == "\\") {
+						i++
+						token = token substr(text, i, 1)
+					} else if (char == "\"") {
+						quote = ""
+					} else {
+						token = token char
+					}
+				} else if (quote == sq) {
+					if (char == sq) {
+						quote = ""
+					} else {
+						token = token char
+					}
+				} else if (char == " " || char == "\t") {
+					if (token != "") {
+						print token
+						token = ""
+					}
+				} else if (char == "\"" || char == sq) {
+					quote = char
+				} else if (char == "\\") {
+					i++
+					token = token substr(text, i, 1)
+				} else {
+					token = token char
+				}
+			}
+			if (token != "") print token
+		}
+	' | awk '
+		{
+			gsub(/%%/, "\001")
+			gsub(/%[fFuUdDnNickvm]/, "")
+			gsub(/\001/, "%")
+			if ($0 != "") print
+		}
+	'
+}
+
+# Collapse "." and ".." lexically.  Only paths that stay at or below /
+# are accepted, so a relative symlink target such as
+# ../share/tuxguitar/bin/tuxguitar.sh works without touching the host.
+bridge_normalize_path() {
+	case $1 in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	printf '%s\n' "$1" | awk -F/ '
+		{
+			depth = 0
+			for (i = 1; i <= NF; i++) {
+				if ($i == "" || $i == ".") continue
+				if ($i == "..") {
+					if (depth == 0) exit 1
+					depth--
+					continue
+				}
+				comp[++depth] = $i
+			}
+			out = ""
+			for (i = 1; i <= depth; i++) out = out "/" comp[i]
+			if (out == "") out = "/"
+			print out
+		}
+	'
+}
+
+# Resolve a path inside $WORK, including absolute symlinks created by the
+# alternative fixes and relative links such as /usr/bin/tuxguitar.  Link
+# targets are re-rooted at $WORK, so the check never escapes into the host.
+bridge_resolve_path() {
+	local work="$1" path="$2" hops=0 target
+	path=$(bridge_normalize_path "$path") || return 1
+	while [ "$hops" -lt 16 ]; do
+		[ -L "$work$path" ] || break
+		target=$(readlink -- "$work$path") || return 1
+		case $target in
+		/*) path=$(bridge_normalize_path "$target") || return 1 ;;
+		*) path=$(bridge_normalize_path "${path%/*}/$target") || return 1 ;;
+		esac
+		hops=$((hops + 1))
+	done
+	[ "$hops" -lt 16 ] || return 1
+	printf '%s\n' "$path"
+	[ -e "$work$path" ]
+}
+
+bridge_exec_in_work() {
+	local work="$1" cmd="$2" resolved
+	resolved=$(bridge_resolve_path "$work" "$cmd") || return 1
+	[ -f "$work$resolved" ] && [ -x "$work$resolved" ] || return 1
+	printf '%s\n' "$resolved"
+}
+
+# Resolve an Exec/CLI command name to an executable inside $WORK.  Search
+# order mirrors PATH and is deterministic: /usr/local/bin, /usr/bin, /bin,
+# /usr/sbin, /sbin, /usr/games, then opt/*/bin.
+bridge_resolve_exec() {
+	local work="$1" cmd="$2" dir candidate
+	case $cmd in
+	/*) bridge_exec_in_work "$work" "$cmd" ;;
+	*/*) return 1 ;;
+	*)
+		for dir in /usr/local/bin /usr/bin /bin /usr/sbin /sbin /usr/games; do
+			bridge_exec_in_work "$work" "$dir/$cmd" && return 0
+		done
+		for candidate in "$work"/opt/*/bin/"$cmd"; do
+			[ -e "$candidate" ] || [ -L "$candidate" ] || continue
+			bridge_exec_in_work "$work" "${candidate#"$work"}" && return 0
+		done
+		return 1
+		;;
+	esac
+}
+
+# First non-assignment, non-"env" token of an Exec line, resolved inside $WORK.
+bridge_desktop_exec() {
+	local work="$1" line="$2" tokens cmd_ln cmd
+	tokens=$(bridge_exec_tokens "$line")
+	[ -n "$tokens" ] || return 1
+	cmd_ln=$(printf '%s\n' "$tokens" | awk '
+		/^[A-Za-z_][A-Za-z0-9_]*=/ { next }
+		/(^|\/)env$/ { next }
+		{ print NR; exit }
+	')
+	[ -n "$cmd_ln" ] || return 1
+	cmd=$(printf '%s\n' "$tokens" | awk -v n="$cmd_ln" 'NR == n { print; exit }')
+	bridge_resolve_exec "$work" "$cmd"
+}
+
+bridge_cli_name_ok() {
+	case $1 in
+	'' | .* | -* | *[!A-Za-z0-9._+-]*) return 1 ;;
+	*.so | *.so.* | *.a | *.o | *.pyc | *.pyo) return 1 ;;
+	*-helper | *-helpers | *-wrapper | *-dbg | *-debug) return 1 ;;
+	esac
+	return 0
+}
+
+bridge_scan_cli_dir() {
+	local work="$1" nsdir="$2" entry cmd resolved
+	[ -d "$work$nsdir" ] || return 0
+	for entry in "$work$nsdir"/*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		cmd=${entry##*/}
+		bridge_cli_name_ok "$cmd" || continue
+		resolved=$(bridge_resolve_path "$work" "$nsdir/$cmd") || continue
+		[ -f "$work$resolved" ] && [ -x "$work$resolved" ] || continue
+		printf 'cli\t%s\t%s\n' "$cmd" "$resolved"
+	done
+}
+
+bridge_scan_desktops() {
+	local work="$1" dir file id path line
+	for dir in "$work/usr/share/applications" \
+		"$work/usr/local/share/applications" \
+		"$work"/opt/*/share/applications; do
+		[ -d "$dir" ] || continue
+		for file in "$dir"/*.desktop; do
+			[ -f "$file" ] || continue
+			id=${file##*/}
+			case $id in
+			gcr-*) continue ;;
+			esac
+			[ "$(bridge_desktop_value "$file" Type)" = Link ] && continue
+			[ "$(bridge_desktop_value "$file" NoDisplay)" = true ] && continue
+			[ "$(bridge_desktop_value "$file" Hidden)" = true ] && continue
+			line=$(bridge_desktop_value "$file" Exec) || continue
+			[ -n "$line" ] || continue
+			bridge_desktop_exec "$work" "$line" >/dev/null || {
+				log "bridge: skipping desktop without resolvable Exec: ${file#"$work"}"
+				continue
+			}
+			path=${file#"$work"}
+			printf 'desktop\t%s\t%s\n' "$id" "$path"
+		done
+	done
+}
+
+bridge_scan_cli() {
+	local work="$1" dir
+	for dir in /usr/local/bin /usr/bin /bin /usr/games; do
+		bridge_scan_cli_dir "$work" "$dir"
+	done
+	for dir in "$work"/opt/*/bin; do
+		[ -d "$dir" ] || continue
+		bridge_scan_cli_dir "$work" "${dir#"$work"}"
+	done
+}
+
+# Runtime detection is deliberately narrow: only declare what the module
+# really carries.  PATH_PREPEND/LD_LIBRARY_PATH are emitted only when the
+# corresponding directory exists inside $WORK and a wrapper explicitly refers
+# to it.
+bridge_scan_env() {
+	local work="$1" jvm app lib entry
+	jvm=
+	if [ -d "$work/usr/lib/jvm/default-java" ]; then
+		jvm=/usr/lib/jvm/default-java
+	else
+		for app in "$work"/usr/lib/jvm/*; do
+			[ -d "$app" ] || continue
+			jvm=${app#"$work"}
+			break
+		done
+	fi
+	if [ -n "$jvm" ]; then
+		printf 'env\tJAVA_HOME\t%s\n' "$jvm"
+		if [ -x "$work$jvm/bin/java" ]; then
+			printf 'env\tPATH_PREPEND\t%s/bin\n' "$jvm"
+		fi
+	fi
+
+	for app in "$work"/opt/*; do
+		[ -d "$app" ] || continue
+		for lib in "$app"/lib/python*/site-packages; do
+			[ -d "$lib" ] || continue
+			printf 'env\tPYTHONPATH\t%s\n' "${lib#"$work"}"
+			break
+		done
+		for lib in "$app/lib" "$app/lib64"; do
+			[ -d "$lib" ] || continue
+			for entry in "$app"/bin/* "$app"/sbin/*; do
+				[ -f "$entry" ] || continue
+				if grep -q 'LD_LIBRARY_PATH' "$entry" 2>/dev/null; then
+					printf 'env\tLD_LIBRARY_PATH\t%s\n' "${lib#"$work"}"
+					break 2
+				fi
+			done
+		done
+	done
+}
+
+# Write the normalised manifest atomically.  Deduplicate by TYPE+NAME so the
+# first (highest-priority) path wins, then LC_ALL=C sort -u.
+bridge_manifest() {
+	local work="$1" raw sorted
+	raw=$work/.noafs-bridge.raw.$$
+	sorted=$work/.noafs-bridge.tmp.$$
+	: >"$raw" || return 1
+	{
+		bridge_scan_desktops "$work"
+		bridge_scan_cli "$work"
+		bridge_scan_env "$work"
+	} >>"$raw" || {
+		rm -f -- "$raw" "$sorted"
+		return 1
+	}
+	awk -F"$TAB" '
+		NF == 3 && $1 ~ /^(cli|desktop|env)$/ &&
+		$2 != "" && $3 ~ /^\// &&
+		$2 !~ /[[:space:]]/ && $3 !~ /[[:space:]]/ &&
+		$3 !~ /\*/ && $3 !~ /\?/ && $3 !~ /\[/ {
+			key = $1 FS $2
+			if (!seen[key]++) print
+		}
+	' "$raw" | LC_ALL=C sort -u >"$sorted" || {
+		rm -f -- "$raw" "$sorted"
+		return 1
+	}
+	rm -f -- "$raw"
+	if [ -s "$sorted" ]; then
+		mv -f -- "$sorted" "$work/.noafs-bridge" || {
+			rm -f -- "$sorted"
+			return 1
+		}
+	else
+		rm -f -- "$sorted"
+	fi
+	return 0
+}
+
+pack_module() {
+	local work="$1" sqfs="$2"
+	case $COMP in
+	gzip) mksquashfs "$work" "$sqfs" -comp gzip -b 256K -Xcompression-level 9 ;;
+	lz4) mksquashfs "$work" "$sqfs" -comp lz4 -Xhc ;;
+	xz) mksquashfs "$work" "$sqfs" -comp xz -b 1M -Xbcj x86 ;;
+	esac
+}
+
+main() {
+	require_root "$@"
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--name)
+			[ "$#" -ge 2 ] || die "$EX_USAGE" "--name needs an argument"
+			NAME=$2
+			shift 2
+			;;
+		--comp)
+			[ "$#" -ge 2 ] || die "$EX_USAGE" "--comp needs an argument"
+			COMP=$2
+			shift 2
+			;;
+		--out)
+			[ "$#" -ge 2 ] || die "$EX_USAGE" "--out needs an argument"
+			OUTDIR=$2
+			shift 2
+			;;
+		--update)
+			UPDATE=1
+			shift
+			;;
+		--keep-extra)
+			STRIP=0
+			shift
+			;;
+		--keep-work)
+			KEEP_WORK=1
+			shift
+			;;
+		--no-bridge)
+			BRIDGE=0
+			shift
+			;;
+		-h | --help)
+			usage
+			exit 0
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			die "$EX_USAGE" "unknown option: $1"
+			;;
+		*)
+			break
+			;;
+		esac
+	done
+	case $COMP in
+	xz | gzip | lz4) ;;
+	*) die "$EX_USAGE" "unsupported compression: $COMP" ;;
+	esac
+	[ "$#" -gt 0 ] || die "$EX_USAGE" "no packages given (see '$PROG --help')"
+
+	need apt-cache
+	need apt-get
+	need dpkg-deb
+	need dpkg-query
+	need mksquashfs
+	need comm
+	need flock
+	need readlink
+
+	mkdir -p -- /run/lock || die "$EX_PRECOND" "cannot create /run/lock"
+	: >>"$LOCKFILE" || die "$EX_PRECOND" "cannot open lock: $LOCKFILE"
+	exec 9>>"$LOCKFILE"
+	flock -w 60 9 || die "$EX_PRECOND" "another pm-apt instance is running"
+
+	MODFILE=$(module_name "$@")
+	case $MODFILE in
+	*.sb | *.squashfs) ;;
+	*) MODFILE=$MODFILE.squashfs ;;
+	esac
+	if [ -z "$WORK_PARENT" ]; then
+		if [ -d /mnt/live/memory/changes ]; then
+			WORK_PARENT=/mnt/live/memory/changes/apt2mod
+		else
+			WORK_PARENT=${TMPDIR:-/tmp}/apt2mod
+		fi
+	fi
+	mkdir -p -- "$WORK_PARENT" "$OUTDIR" ||
+		die "$EX_PRECOND" "cannot create work/output directories"
+	WORK=$WORK_PARENT/${MODFILE%.*}
+	SQFS=$OUTDIR/$MODFILE
+	if [ -e "$WORK" ]; then
+		die "$EX_PRECOND" "working directory already exists: $WORK"
+	fi
+	if [ -e "$SQFS" ]; then
+		die "$EX_PRECOND" "module already exists: $SQFS"
+	fi
+
+	if [ "$UPDATE" = 1 ]; then
+		log "apt-get update"
+		apt-get update || warn "apt-get update failed; using existing package lists"
+	fi
+
+	mkdir -p -- "$WORK" || die "$EX_PRECOND" "cannot create work dir: $WORK"
+	local deps_file installed_file need_file
+	deps_file=$WORK/.deps
+	installed_file=$WORK/.installed
+	need_file=$WORK/.need
+	dependency_names "$@" >"$deps_file" || die "$EX_PRECOND" "dependency resolution failed"
+	installed_names >"$installed_file" || die "$EX_PRECOND" "cannot read installed packages"
+	LC_ALL=C comm -23 "$deps_file" "$installed_file" >"$need_file" ||
+		die "$EX_PRECOND" "cannot compute dependency list"
+	log "work: $WORK"
+	log "output: $SQFS"
+	log "packages: $*"
+	[ -s "$need_file" ] && log "missing dependencies: $(tr '\n' ' ' <"$need_file")"
+
+	download_packages "$WORK/.debs" "$need_file" "$@"
+	unpack_debs "$WORK" "$WORK/.debs"
+	fix_java_alternative "$WORK" || die "$EX_BUILD" "cannot create /usr/bin/java"
+	if [ "$BRIDGE" = 1 ]; then
+		log "collecting bridge manifest"
+		bridge_manifest "$WORK" || die "$EX_BUILD" "cannot write .noafs-bridge"
+		if [ -f "$WORK/.noafs-bridge" ]; then
+			log "bridge entries: $(awk -F"$TAB" '
+				{ n[$1]++ }
+				END {
+					printf "cli=%d desktop=%d env=%d",
+						n["cli"] + 0, n["desktop"] + 0, n["env"] + 0
+				}
+			' "$WORK/.noafs-bridge")"
+		else
+			log "bridge manifest: nothing to record"
+		fi
+	fi
+	rm -f -- "$deps_file" "$installed_file" "$need_file"
+	if [ "$STRIP" = 1 ]; then
+		log "stripping fonts/locales/doc/man"
+		strip_extra "$WORK"
+	fi
+	log "creating module: $SQFS ($COMP)"
+	pack_module "$WORK" "$SQFS" || die "$EX_BUILD" "mksquashfs failed"
+	[ -f "$SQFS" ] || die "$EX_BUILD" "module was not created: $SQFS"
+	BUILD_OK=1
+	log "done: $SQFS ($(du -h -- "$SQFS" | awk '{ print $1 }'))"
+}
+
+main "$@"

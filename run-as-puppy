@@ -1,0 +1,183 @@
+#!/bin/bash
+# run-as-puppy — run a GUI command as user puppy with a working session bus
+# and a private mount namespace for the host audio/display bridge.
+#
+# The bridge is built with "unshare --mount", not bubblewrap.  bwrap always
+# sets PR_SET_NO_NEW_PRIVS, which disables setuid helpers.  AppImage/FUSE
+# (fusermount) and Chromium's SUID sandbox need those helpers, so Chromium
+# based AppImages such as Helium fail with:
+#   fusermount: mount failed: Operation not permitted
+# A plain mount namespace keeps no_new_privs=0, still keeps the binds private
+# to the launched application, and lets those helpers work normally.
+set -u
+
+PROG=run-as-puppy
+SELF=$(realpath -e -- "$0" 2>/dev/null) || SELF=$0
+
+usage() {
+	cat <<EOF
+Usage: $PROG <command> [arguments]
+
+Run <command> as user puppy with a per-namespace session D-Bus and a private
+mount namespace that bridges the host PulseAudio/PipeWire/Wayland sockets.
+EOF
+}
+
+[ "$#" -ge 1 ] || {
+	usage >&2
+	exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Stage 2: already inside the private mount namespace created by stage 1.
+# Bind the host sockets, then drop to puppy and exec the command.
+# ---------------------------------------------------------------------------
+if [ "${RUN_AS_PUPPY_STAGE:-}" = bridge ]; then
+	[ "$#" -ge 1 ] || {
+		usage >&2
+		exit 1
+	}
+
+	runtime_dir=${RUN_AS_PUPPY_RUNTIME:?}
+	host_runtime=${RUN_AS_PUPPY_HOST_RUNTIME:?}
+	bus_socket=${RUN_AS_PUPPY_BUS:?}
+	puppy_uid=${RUN_AS_PUPPY_UID:?}
+	puppy_gid=${RUN_AS_PUPPY_GID:?}
+	puppy_home=${RUN_AS_PUPPY_HOME:?}
+
+	env_args=(
+		"DISPLAY=${DISPLAY:-:0}"
+		"XDG_RUNTIME_DIR=$runtime_dir"
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=$bus_socket"
+		"HOME=$puppy_home"
+		"USER=puppy"
+		"LOGNAME=puppy"
+		"SHELL=/bin/bash"
+	)
+
+	bind_socket() {
+		local src="$1" dst="$2"
+		install -d -o "$puppy_uid" -g "$puppy_gid" -m 0700 "${dst%/*}" || return 1
+		if [ ! -e "$dst" ]; then
+			install -o "$puppy_uid" -g "$puppy_gid" -m 0600 /dev/null "$dst" ||
+				return 1
+		fi
+		mount --bind -- "$src" "$dst"
+	}
+
+	if [ "$host_runtime" != "$runtime_dir" ]; then
+		pulse_src=$host_runtime/pulse/native
+		if [ -S "$pulse_src" ]; then
+			if bind_socket "$pulse_src" "$runtime_dir/pulse/native"; then
+				env_args+=("PULSE_SERVER=unix:$runtime_dir/pulse/native")
+			else
+				echo "$PROG: cannot bridge PulseAudio socket" >&2
+			fi
+		fi
+
+		# Native PipeWire output.  The host socket is root:root 0755 by
+		# default; give only the puppy group access.
+		pipewire_src=$host_runtime/pipewire-0
+		if [ -S "$pipewire_src" ]; then
+			chgrp "$puppy_gid" "$pipewire_src" 2>/dev/null || true
+			chmod 0660 "$pipewire_src" 2>/dev/null || true
+			if bind_socket "$pipewire_src" "$runtime_dir/pipewire-0"; then
+				env_args+=(
+					"PIPEWIRE_RUNTIME_DIR=$runtime_dir"
+					"PIPEWIRE_REMOTE=pipewire-0"
+				)
+			else
+				echo "$PROG: cannot bridge PipeWire socket" >&2
+			fi
+		fi
+
+		wayland_name=${WAYLAND_DISPLAY:-wayland-0}
+		wayland_src=$host_runtime/$wayland_name
+		if [ -S "$wayland_src" ]; then
+			if bind_socket "$wayland_src" "$runtime_dir/$wayland_name"; then
+				env_args+=("WAYLAND_DISPLAY=$wayland_name")
+			else
+				echo "$PROG: cannot bridge Wayland socket" >&2
+			fi
+		fi
+	fi
+
+	# The old launcher used "sudo -i", which changed into the target user's
+	# home.  Keep that: a cwd under /root is not traversable by puppy and
+	# makes Chromium's launcher fail to restore its working directory.
+	if [ -d "$puppy_home" ]; then
+		cd "$puppy_home" || exit 2
+	fi
+
+	unset RUN_AS_PUPPY_STAGE
+	# Keep puppy's uid (files created by applications stay puppy-owned) but
+	# carry the filesystem-override capabilities.  This is one central policy
+	# for every module launched through run-as-puppy: applications may read
+	# and write root-owned paths anywhere on the live system, without running
+	# as uid 0 and without per-application chmod/ACL patches.
+	fs_caps='+dac_override,+dac_read_search,+fowner'
+	exec setpriv --reuid="$puppy_uid" --regid="$puppy_gid" --init-groups \
+		--inh-caps="$fs_caps" --ambient-caps="$fs_caps" \
+		env "${env_args[@]}" "$@"
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 1: prepare the runtime dir and session bus, then re-exec inside a
+# private mount namespace.  unshare (unlike bwrap) does not set no_new_privs.
+# ---------------------------------------------------------------------------
+[ "$(id -u)" -eq 0 ] || {
+	echo "$PROG: root privileges required" >&2
+	exit 2
+}
+
+command -v unshare >/dev/null 2>&1 || {
+	echo "$PROG: util-linux unshare not found" >&2
+	exit 2
+}
+
+puppy_uid=$(id -u puppy) || exit 2
+puppy_gid=$(id -g puppy) || exit 2
+puppy_home=$(getent passwd "$puppy_uid" | cut -d: -f6) || exit 2
+runtime_dir=/run/user/$puppy_uid
+host_runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+ns_id=$(stat -Lc %i -- /proc/self/ns/mnt) || exit 2
+bus_socket=$runtime_dir/bus.$ns_id
+
+mkdir -p /run/lock || exit 2
+exec 9>>/run/lock/run-as-puppy.lock || exit 2
+flock -w 30 9 || {
+	echo "$PROG: cannot lock /run/lock/run-as-puppy.lock" >&2
+	exit 2
+}
+
+install -d -o "$puppy_uid" -g "$puppy_gid" -m 0700 "$runtime_dir" || exit 2
+
+# vokoscreenNG (and some other Qt apps) segfaults when ~/Pictures is missing:
+# it logs "Pictures permission: ERROR" and then dereferences an empty path.
+# Create the standard media directories for the target user before launch.
+[ -n "$puppy_home" ] || exit 2
+for dir in Pictures Videos; do
+	[ -d "$puppy_home/$dir" ] ||
+		install -d -o "$puppy_uid" -g "$puppy_gid" -m 0755 "$puppy_home/$dir" ||
+		exit 2
+done
+
+if [ ! -S "$bus_socket" ]; then
+	sudo -u puppy dbus-daemon --session --fork \
+		--address="unix:path=$bus_socket" --nopidfile || exit 2
+fi
+
+flock -u 9
+exec 9>&-
+
+xhost +local:puppy >/dev/null 2>&1 || true
+
+export RUN_AS_PUPPY_RUNTIME=$runtime_dir
+export RUN_AS_PUPPY_HOST_RUNTIME=$host_runtime
+export RUN_AS_PUPPY_BUS=$bus_socket
+export RUN_AS_PUPPY_UID=$puppy_uid
+export RUN_AS_PUPPY_GID=$puppy_gid
+export RUN_AS_PUPPY_HOME=$puppy_home
+export RUN_AS_PUPPY_STAGE=bridge
+
+exec unshare --mount --propagation private -- "$SELF" "$@"
