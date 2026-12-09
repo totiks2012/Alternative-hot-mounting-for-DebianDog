@@ -9,6 +9,8 @@ Alternative hot module mounting for DebianDog via mount namespaces, overlayfs, a
 
 ## Dependencies
 
+![hot-mount.gif](./hot-mount.gif)
+
 The tools are plain shell scripts, but they are not dependency-free. The
 list below is the practical minimum for a Debian Dog / Debian live system.
 Package names are Debian names; equivalents from other distributions can be
