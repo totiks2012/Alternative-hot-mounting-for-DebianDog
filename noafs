@@ -5,7 +5,7 @@
 #
 # Scope:
 #   * mount a .squashfs image (or use a plain directory) read-only;
-#   * project its tree over the live root with mount --bind only;
+#   * project its top-level tree over the root view inside that namespace;
 #   * every projection lives in its own mount namespace, so it never touches
 #     the host tree or another projection;
 #   * strict reverse unmount on drop (never lazy, never forced).
@@ -88,8 +88,6 @@ Notes:
     projection itself, so commands run by name without a manual "enter".
   * "bridges" shows the module's .noafs-bridge manifest (paths are inside
     the projection namespace, never host paths).
-  * "apply" also publishes every path the module carries under root/ and
-    usr/local/ in the host namespace; "drop" removes those mounts.
   * "drop" never uses lazy unmount.  A busy target returns code $EX_BUSY and
     keeps the journal for a retry.
 EOF
@@ -754,260 +752,6 @@ __apply() {
 	return 0
 }
 
-# Publish every path the module carries under root/ and usr/local/ in the
-# host namespace.  Missing targets are overlaid whole; existing directories
-# are recursed into, so a broad host directory such as ~/.config is not
-# replaced by a single module overlay.  Every mount is journaled and removed
-# again by drop.
-publish_dir() {
-	local src="$1" target="$2" ref created=- index upper work
-	local mode owner group
-	if [ -e "$target" ] || [ -L "$target" ]; then
-		if [ -L "$target" ] || [ ! -d "$target" ]; then
-			warn "publish: path type conflict: $target"
-			return 0
-		fi
-		ref=$target
-	else
-		mkdir -p -- "$target" || return 1
-		created='dir'
-		ref=$src
-	fi
-	index=$((HOST_INDEX + 1))
-	HOST_INDEX=$index
-	upper=$HOST_STATE/host/$index/upper
-	work=$HOST_STATE/host/$index/work
-	printf '%s\t%s\t%s\t%s\n' \
-		"$target" overlay "$created" "$index" >>"$HOST_JOURNAL" || {
-		if [ "$created" = dir ]; then
-			rmdir -- "$target" 2>/dev/null || true
-		fi
-		return 1
-	}
-	if ! mkdir -p -- "$upper" "$work"; then
-		unpublish_host_paths "$HOST_STATE" || true
-		return 1
-	fi
-	if ! mode=$(stat -c %a -- "$ref") ||
-		! owner=$(stat -c %u -- "$ref") ||
-		! group=$(stat -c %g -- "$ref") ||
-		! chown "$owner:$group" -- "$upper" ||
-		! chmod "$mode" -- "$upper"; then
-		unpublish_host_paths "$HOST_STATE" || true
-		return 1
-	fi
-	if ! mount -t overlay overlay \
-		-o "lowerdir=$src:$target,upperdir=$upper,workdir=$work" "$target"; then
-		err "publish: failed to overlay: $target"
-		unpublish_host_paths "$HOST_STATE" || true
-		return 1
-	fi
-	if ! mount --make-private -- "$target"; then
-		err "publish: cannot make private: $target"
-		unpublish_host_paths "$HOST_STATE" || true
-		return 1
-	fi
-	log "published: $target"
-	return 0
-}
-
-publish_file() {
-	local src="$1" target="$2" created=-
-	if [ -e "$target" ] || [ -L "$target" ]; then
-		if [ -L "$target" ] || [ ! -f "$target" ]; then
-			warn "publish: path type conflict: $target"
-			return 0
-		fi
-		if mountpoint -q -- "$target"; then
-			warn "publish: target already mounted, skipping: $target"
-			return 0
-		fi
-	else
-		mkdir -p -- "${target%/*}" || return 1
-		: >"$target" || return 1
-		created='file'
-	fi
-	printf '%s\t%s\t%s\t%s\n' \
-		"$target" bind "$created" 0 >>"$HOST_JOURNAL" || {
-		if [ "$created" = file ]; then
-			rm -f -- "$target" 2>/dev/null || true
-		fi
-		return 1
-	}
-	if ! mount --bind "$src" "$target"; then
-		err "publish: failed to bind: $target"
-		unpublish_host_paths "$HOST_STATE" || true
-		return 1
-	fi
-	if ! mount --make-private -- "$target"; then
-		err "publish: cannot make private: $target"
-		unpublish_host_paths "$HOST_STATE" || true
-		return 1
-	fi
-	log "published: $target"
-	return 0
-}
-
-# Recursive worker.  A missing target gets one overlay for the whole subtree;
-# an existing directory is merged by descending into the module's children.
-# When every host entry is also provided by the module, one overlay replaces
-# the directory instead of binding each child separately.
-publish_tree() {
-	local src="$1" target="$2" entry base resolved covered=1
-	[ -e "$src" ] || [ -L "$src" ] || return 0
-	if [ -L "$src" ]; then
-		resolved=$(realpath -e -- "$src" 2>/dev/null) || {
-			warn "publish: dangling symlink: $src"
-			return 0
-		}
-		case $resolved in
-		"$HOST_SRC"/*) src=$resolved ;;
-		*)
-			warn "publish: symlink escapes module: $src"
-			return 0
-			;;
-		esac
-	fi
-	if [ -d "$src" ]; then
-		if [ -d "$target" ] && mountpoint -q -- "$target"; then
-			# Already published (legacy whole-dir overlay or another
-			# module's mount).  Never mount on top of it.
-			warn "publish: target already mounted, skipping: $target"
-			return 0
-		fi
-		if [ ! -e "$target" ] && [ ! -L "$target" ]; then
-			publish_dir "$src" "$target"
-			return $?
-		fi
-		if [ -L "$target" ] || [ ! -d "$target" ]; then
-			warn "publish: path type conflict: $target"
-			return 0
-		fi
-		# ~/.local/bin is a shared container: several modules contribute
-		# their own children, so never overlay the whole directory.
-		if [ "$target" = "$ROOT/root/.local/bin" ]; then
-			covered=0
-		fi
-		for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
-			[ -e "$entry" ] || [ -L "$entry" ] || continue
-			base=${entry##*/}
-			case $base in
-			. | ..) continue ;;
-			esac
-			if [ ! -e "$src/$base" ] && [ ! -L "$src/$base" ]; then
-				covered=0
-				break
-			fi
-		done
-		if [ "$covered" = 1 ]; then
-			publish_dir "$src" "$target"
-			return $?
-		fi
-		for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
-			[ -e "$entry" ] || [ -L "$entry" ] || continue
-			base=${entry##*/}
-			case $base in
-			. | ..) continue ;;
-			esac
-			publish_tree "$entry" "$target/$base" || return 1
-		done
-		return 0
-	fi
-	if [ -f "$src" ]; then
-		if [ -f "$target" ] && [ ! -L "$target" ] &&
-			cmp -s -- "$src" "$target"; then
-			return 0
-		fi
-		publish_file "$src" "$target"
-		return $?
-	fi
-	warn "publish: unsupported object: $src"
-	return 0
-}
-
-publish_host_paths() {
-	local name="$1" source="$2" state="$3" is_loop hostsrc count
-	HOST_STATE=$state
-	HOST_JOURNAL=$state/host.mounts
-	HOST_INDEX=0
-	HOST_SRC=
-	: >"$HOST_JOURNAL" || return 1
-	is_loop=$(cat "$state/is_loop" 2>/dev/null) || is_loop=0
-	if [ "$is_loop" = 1 ]; then
-		hostsrc=$state/hostsrc
-		mkdir -p -- "$hostsrc" || return 1
-		if ! mount -o loop,ro -- "$source" "$hostsrc"; then
-			err "publish: cannot mount module: $source"
-			rmdir -- "$hostsrc" 2>/dev/null || true
-			rm -f -- "$HOST_JOURNAL"
-			return 1
-		fi
-	else
-		hostsrc=$source
-	fi
-	HOST_SRC=$hostsrc
-	if ! publish_tree "$hostsrc/root" "$ROOT/root"; then
-		unpublish_host_paths "$state" || true
-		return 1
-	fi
-	if ! publish_tree "$hostsrc/usr/local" "$ROOT/usr/local"; then
-		unpublish_host_paths "$state" || true
-		return 1
-	fi
-	count=$(awk 'NF { n++ } END { print n + 0 }' "$HOST_JOURNAL")
-	if [ "$count" -eq 0 ]; then
-		if [ "$is_loop" = 1 ] && mountpoint -q -- "$hostsrc"; then
-			umount -- "$hostsrc" 2>/dev/null || true
-		fi
-		if [ "$is_loop" = 1 ]; then
-			rmdir -- "$hostsrc" 2>/dev/null || true
-		fi
-		rm -f -- "$HOST_JOURNAL"
-		rmdir -- "$state/host" 2>/dev/null || true
-		return 0
-	fi
-	log "published host paths: $name ($count mounts)"
-	return 0
-}
-
-# Remove every host mount in reverse journal order.  A busy target keeps the
-# journal and returns EX_BUSY so the same drop can be retried.
-unpublish_host_paths() {
-	local state="$1" target kind created index
-	if [ -f "$state/host.mounts" ]; then
-		awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' \
-			"$state/host.mounts" >"$state/host.todo"
-		while IFS=$TAB read -r target kind created index; do
-			[ -n "$target" ] || continue
-			if mountpoint -q -- "$target"; then
-				if ! umount -- "$target"; then
-					err "publish: cannot unmount (busy): $target"
-					return "$EX_BUSY"
-				fi
-			fi
-			if [ "$created" = dir ]; then
-				rmdir -- "$target" 2>/dev/null || true
-			elif [ "$created" = file ]; then
-				rm -f -- "$target" 2>/dev/null || true
-			fi
-			if [ "$kind" = overlay ] && [ -n "$index" ]; then
-				rm -rf -- "$state/host/$index"
-			fi
-		done <"$state/host.todo"
-		rm -f -- "$state/host.todo" "$state/host.mounts"
-	fi
-	if mountpoint -q -- "$state/hostsrc"; then
-		if ! umount -- "$state/hostsrc"; then
-			err "publish: cannot unmount module: $state/hostsrc"
-			return "$EX_BUSY"
-		fi
-	fi
-	rmdir -- "$state/hostsrc" 2>/dev/null || true
-	rm -rf -- "$state/host"
-	rm -f -- "$state/host.info"
-	return 0
-}
-
 cmd_apply() {
 	local source_arg name source existing state rc
 	[ "$#" -ge 1 ] || die "$EX_USAGE" "no source given (see '$PROG help')"
@@ -1036,10 +780,6 @@ cmd_apply() {
 	if [ -n "$existing" ]; then
 		if [ "$existing" = "$source" ]; then
 			log "already applied: $name"
-			if [ ! -f "$state/host.mounts" ]; then
-				publish_host_paths "$name" "$source" "$state" ||
-					warn "cannot publish host paths: $name"
-			fi
 			exit 0
 		fi
 		die "$EX_PRECOND" "name collision: $name already applied from $existing"
@@ -1047,7 +787,6 @@ cmd_apply() {
 
 	if [ -e "$state" ]; then
 		warn "cleaning stale state dir: $state"
-		unpublish_host_paths "$state" || exit "$EX_BUSY"
 		cleanup_placeholders "$state"
 		rm -rf -- "$state" || die "$EX_STATE" "cannot remove stale state: $state"
 	fi
@@ -1057,8 +796,6 @@ cmd_apply() {
 		"$SELF" __apply "$name" "$source" "$state"
 	rc=$?
 	[ "$rc" -eq 0 ] || exit "$rc"
-	publish_host_paths "$name" "$source" "$state" ||
-		warn "cannot publish host paths: $name"
 	return 0
 }
 
@@ -1077,7 +814,6 @@ drop_one() {
 	pid=$(find_ns_pid "$keeper" "$start" "$inode")
 	if [ -z "$pid" ]; then
 		warn "namespace already gone: $name"
-		unpublish_host_paths "$state" || return "$EX_BUSY"
 		cleanup_placeholders "$state"
 		registry_remove "$name"
 		rm -rf -- "$state"
@@ -1088,10 +824,6 @@ drop_one() {
 	# Failing to take it exclusively means a real application is still running.
 	if ! acquire_app_exclusive_nowait "$state/app.lock"; then
 		err "projection in use: $name"
-		return "$EX_BUSY"
-	fi
-	if ! unpublish_host_paths "$state"; then
-		exec 8>&-
 		return "$EX_BUSY"
 	fi
 	# No application holds the lock: any other namespace member is an orphan
