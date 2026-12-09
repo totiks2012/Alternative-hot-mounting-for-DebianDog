@@ -1,4 +1,4 @@
-# noafs, pm-tui and pm-apt — English-interface snapshot
+# noafs, pm-tui and pm-apt — Alternative-hot-mounting-tool-for-DebianDog
 
 ![hot-mount](./hot-mount.gif)
 
