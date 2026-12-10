@@ -5,9 +5,11 @@
 # Backend for pm-tui's "create module from apt" item.  It follows the compact
 # owapt2sb approach: resolve dependencies, download only packages that are not
 # already installed, unpack the .deb files with dpkg-deb -x (no apt install,
-# no maintainer scripts, no dpkg database in the module), strip docs/locales/
-# fonts/man, then pack with mksquashfs.  Output always goes to
-# $PMPLUG_MODULE_DIR (default ~/modules); there is no GUI.
+# no maintainer scripts, no dpkg database in the module), strip docs/man and
+# non-English/non-Russian translations, then pack with mksquashfs.  Fonts are
+# kept: font packages are hard dependencies (for example hedgewars needs
+# wqy-zenhei at runtime).  Output always goes to $PMPLUG_MODULE_DIR
+# (default ~/modules); there is no GUI.
 
 set -u
 umask 022
@@ -49,7 +51,8 @@ Options:
   --comp TYPE    compression: xz (default), gzip, lz4
   --out DIR      output directory (default: \$PMPLUG_MODULE_DIR or ~/modules)
   --update       run apt-get update first
-  --keep-extra   keep usr/share/{fonts,locale,doc,man}
+  --keep-extra   keep usr/share/{locale,doc,man} (default: en/ru locales
+                 only, no docs or man pages; fonts are always kept)
   --keep-work    keep the staging directory after a successful build
   --no-bridge    do not generate .noafs-bridge in the module tree
   -h, --help     this help
@@ -118,17 +121,15 @@ module_name() {
 	printf '%s\n' "$name"
 }
 
-# Dependencies of PACKAGE, without the alternatives already satisfied by the
-# live system.  Virtual packages (<name>) and :arch qualifiers are normalised.
+# Packages that apt would install for PACKAGE... on the live system.
+# "apt-get -s" is a simulation: it resolves alternative dependencies the way
+# apt does (for example fontconfig-config's font choice, or
+# libavformat61 | libavformat-extra61) instead of treating every branch of
+# every alternative as required.  Nothing is installed or changed.
 dependency_names() {
-	local spec package
-	for spec in "$@"; do
-		package=${spec%%=*}
-		apt-cache depends --recurse --no-recommends --no-suggests \
-			--no-conflicts --no-breaks --no-replaces --no-enhances \
-			"$package" 2>/dev/null
-	done | awk -F': ' '/: / { print $2 }' |
-		sed 's/<[^>]*>//g; s/:.*//' | LC_ALL=C sort -u
+	LC_ALL=C apt-get -s install --no-install-recommends \
+		--no-install-suggests "$@" 2>/dev/null |
+		awk '/^Inst / { print $2 }' | LC_ALL=C sort -u
 }
 
 installed_names() {
@@ -166,9 +167,21 @@ unpack_debs() {
 }
 
 strip_extra() {
-	local work="$1"
-	rm -rf -- "${work:?}/usr/share/fonts" "${work:?}/usr/share/locale" \
-		"${work:?}/usr/share/doc" "${work:?}/usr/share/man"
+	local work="$1" entry name
+	# Keep only English and Russian gettext catalogues.  Everything else
+	# (docs, man, other translations) is dropped to keep modules small.
+	# Top-level non-directory entries such as locale.alias are preserved.
+	if [ -d "$work/usr/share/locale" ]; then
+		for entry in "$work"/usr/share/locale/*; do
+			[ -d "$entry" ] || continue
+			name=${entry##*/}
+			case $name in
+			en | en[_.@]* | ru | ru[_.@]*) ;;
+			*) rm -rf -- "$entry" ;;
+			esac
+		done
+	fi
+	rm -rf -- "${work:?}/usr/share/doc" "${work:?}/usr/share/man"
 }
 
 # Maintainer scripts are not run (dpkg-deb -x only unpacks the data), so
@@ -655,7 +668,7 @@ main() {
 	fi
 	rm -f -- "$deps_file" "$installed_file" "$need_file"
 	if [ "$STRIP" = 1 ]; then
-		log "stripping fonts/locales/doc/man"
+		log "stripping docs/man and non-en/ru translations"
 		strip_extra "$WORK"
 	fi
 	log "creating module: $SQFS ($COMP)"
